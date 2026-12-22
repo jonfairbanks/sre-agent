@@ -752,7 +752,7 @@ def _start_slack_bolt(main_loop: asyncio.AbstractEventLoop):
 
         if _slack_shutdown.is_set():
             return
-        bolt = App(token=bot_token, client=getattr(_notifier, "_client", None), logger=SafeWebLogger())
+        bolt = App(token=bot_token, logger=SafeWebLogger())
         from finding_mutes import register_finding_mute_actions
         register_finding_mute_actions(bolt, _db, _approver_allowed)
 
@@ -804,6 +804,11 @@ def _start_slack_bolt(main_loop: asyncio.AbstractEventLoop):
                 _executor.submit(_run_structured_health_check_for_slack, text, session, client, channel, thread_ts)
             else:
                 _executor.submit(_run_for_slack, text, session, client, channel, thread_ts, event["ts"])
+
+        @bolt.event("message")
+        def acknowledge_message():
+            # Bolt auto-acks events. Only app_mention should start an agent run.
+            pass
 
         def _resolve_click(body, client, verb: str):
             """Shared guard for approve/reject clicks.

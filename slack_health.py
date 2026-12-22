@@ -117,7 +117,9 @@ class SafeSocketLogger(logging.Logger):
     def _log(self, level, msg, args, exc_info=None, extra=None, stack_info=False, stacklevel=1):
         event = "socket_lifecycle"
         text = str(msg)
-        if "Reconnecting" in text or "reconnect" in text:
+        if text.startswith("Unsuccessful Bolt execution result"):
+            event = "bolt_response_failed"
+        elif "Reconnecting" in text or "reconnect" in text:
             event = "socket_reconnect"
         elif text.startswith("A new session has been established"):
             event = "socket_connected"
@@ -136,13 +138,29 @@ class SafeSocketLogger(logging.Logger):
 
 
 class SafeWebLogger(logging.Logger):
-    """Keep HTTP SDK diagnostics from logging headers or report bodies."""
+    """Log only fixed categories for Bolt and the Web API client."""
+
+    _PREFIXES = {
+        "As you gave `client` as well": "bolt_duplicate_token",
+        "Unhandled request (": "bolt_unhandled_request",
+        "A global middleware (": "bolt_middleware_skipped",
+        "Failed to run a middleware": "bolt_middleware_failed",
+        "Failed to run listener function": "bolt_listener_failed",
+        "Going to retry the same request": "web_retry",
+        "Failed to send a request to Slack API server": "web_request_failed",
+        "Failed to decode Slack API response": "web_decode_failed",
+    }
+
     def __init__(self):
         super().__init__("sre-agent.slack.web", logging.INFO)
         self.parent = logging.getLogger("sre-agent.slack")
 
     def _log(self, level, msg, args, exc_info=None, extra=None, stack_info=False, stacklevel=1):
-        super()._log(level, "Slack Web API transport event", (), exc_info=None,
+        text = str(msg)
+        event = next((name for prefix, name in self._PREFIXES.items() if text.startswith(prefix)), "web_event")
+        if text.endswith(" didn't call ack()"):
+            event = "bolt_missing_ack"
+        super()._log(level, "Slack SDK %s", (event,), exc_info=None,
                      stack_info=False, stacklevel=stacklevel)
 
 def install_socket_health(handler, health):

@@ -291,3 +291,25 @@ def test_no_active_findings_with_missing_collection_never_claims_all_clear():
     assert "Health Unknown" in payload["text"]
     assert "All Clear" not in payload["text"]
     assert "Node Metrics: No samples returned." in str(payload["blocks"])
+
+
+def test_web_logger_only_emits_safe_categories(caplog):
+    from slack_health import SafeWebLogger
+
+    logger = SafeWebLogger()
+    with caplog.at_level(logging.INFO):
+        logger.warning("As you gave `client` as well, `token` will be unused.")
+        logger.warning("private-listener didn't call ack()")
+        logger.info("Going to retry the same request: POST https://private")
+        try:
+            raise RuntimeError("private-error")
+        except RuntimeError:
+            logger.exception("Failed to send a request to Slack API server: %s", "private-token")
+        logger.warning("unknown private payload %s", "private-body", extra={"token": "private-token"})
+
+    assert caplog.messages == [
+        "Slack SDK bolt_duplicate_token", "Slack SDK bolt_missing_ack",
+        "Slack SDK web_retry", "Slack SDK web_request_failed", "Slack SDK web_event",
+    ]
+    assert "private" not in caplog.text
+    assert all(r.exc_info is None and not hasattr(r, "token") for r in caplog.records)
