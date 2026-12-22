@@ -69,14 +69,57 @@ class NotificationDelivery:
                         delivered += 1
                         continue
                 elif payload.get("type") == "crash_alert":
-                    message_ts = self.notifier.send_alert(
-                        payload["severity"], payload["title"], payload["message"],
-                        namespace=payload.get("namespace", ""),
-                        notification_id=row["id"], raise_on_error=True,
-                    )
+                    incident_id = payload.get("incident_id")
+                    role = payload.get("incident_role")
+                    thread = None
+                    routing = {}
+                    if incident_id:
+                        if role not in {"root", "member", "escalation", "recovery"}:
+                            raise SlackDeliveryError("InvalidIncidentRole")
+                        thread = self.db.incident_thread(incident_id)
+                        if thread is not None and not (
+                            isinstance(thread, (tuple, list)) and len(thread) == 2
+                            and all(isinstance(value, str) and value for value in thread)
+                        ):
+                            raise SlackDeliveryError("InvalidIncidentThread")
+                        if thread:
+                            if role == "member":
+                                routing = {"message_channel": thread[0], "thread_ts": thread[1]}
+                            elif role != "root":
+                                routing = {"message_channel": thread[0]}
+                        elif role not in {"root", "escalation"} and not row.get("standalone"):
+                            raise SlackDeliveryError("IncidentThreadUnavailable")
+                    elif role:
+                        raise SlackDeliveryError("IncidentIdentityUnavailable")
+                    if incident_id and role == "root" and thread:
+                        # A previous lease posted and bound this root before
+                        # failing to defer evidence or finish the outbox row.
+                        channel, message_ts = thread
+                    else:
+                        def post():
+                            return self.notifier.send_alert(
+                                payload["severity"], payload["title"], payload["message"],
+                                namespace=payload.get("namespace", ""),
+                                notification_id=row["id"], raise_on_error=True, **routing,
+                            )
+                        try:
+                            message_ts = post()
+                        except SlackDeliveryError as error:
+                            if "thread_ts" not in routing or error.error_type != "MissingSlackThread":
+                                raise
+                            # A deleted parent must not hold evidence in the retry queue forever.
+                            del routing["thread_ts"]
+                            message_ts = post()
+                        channel = routing.get("message_channel") or getattr(self.notifier, "_channel_id", None)
+                        if incident_id and role == "root":
+                            if not message_ts or not isinstance(channel, str) or not channel:
+                                raise SlackDeliveryError("IncidentThreadUnavailable")
+                            if not self.db.bind_incident_thread(
+                                incident_id, channel, message_ts, row["id"], attempts=row["attempts"],
+                            ):
+                                break
                     if message_ts and payload.get("crash_evidence"):
                         updated = {**payload, "type": "crash_evidence", "message_ts": message_ts}
-                        channel = getattr(self.notifier, "_channel_id", None)
                         if isinstance(channel, str) and channel:
                             updated["message_channel"] = channel
                         if not self.db.defer_crash_evidence(

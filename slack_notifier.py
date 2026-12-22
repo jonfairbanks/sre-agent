@@ -9,7 +9,7 @@ from html import escape
 
 from config import MONITOR_ACK_HOURS
 from monitor_state import humanize_age
-from slack_health import SlackRuntimeHealth, SafeWebLogger, delivery_error, safe_error_type
+from slack_health import SlackDeliveryError, SlackRuntimeHealth, SafeWebLogger, delivery_error, safe_error_type
 
 log = logging.getLogger("sre-agent.slack")
 
@@ -88,6 +88,7 @@ class SlackNotifier:
         raise_on_error: bool = False,
         message_ts: str | None = None,
         message_channel: str | None = None,
+        thread_ts: str | None = None,
     ) -> Optional[str]:
         """Send a severity-tagged alert. Returns message ts or None."""
         if not self.enabled:
@@ -117,7 +118,8 @@ class SlackNotifier:
             blocks.append({"type": "context", "elements": [{"type": "mrkdwn", "text": " · ".join(context)}]})
         return self._post(blocks=blocks, color=color, text=f"{emoji} {title}",
                           notification_id=notification_id, raise_on_error=raise_on_error,
-                          top_level=True, message_ts=message_ts, message_channel=message_channel)
+                          top_level=True, message_ts=message_ts, message_channel=message_channel,
+                          thread_ts=thread_ts)
 
     def send_structured_report(
         self,
@@ -667,13 +669,16 @@ class SlackNotifier:
         top_level: bool = False,
         message_ts: str | None = None,
         message_channel: str | None = None,
+        thread_ts: str | None = None,
     ) -> Optional[str]:
         """Post a message and return the ts."""
-        post_kwargs = {"channel": self.channel, "text": text,
+        post_kwargs = {"channel": message_channel or self.channel, "text": text,
                        "attachments": [{"color": color, "blocks": blocks}]}
         if top_level:
             post_kwargs.pop("attachments")
             post_kwargs["blocks"] = blocks
+        if thread_ts and not message_ts:
+            post_kwargs["thread_ts"] = thread_ts
         if notification_id and not message_ts:
             post_kwargs["client_msg_id"] = notification_id
         try:
@@ -683,7 +688,8 @@ class SlackNotifier:
                 resp = self._client.chat_update(**post_kwargs)
             else:
                 resp = self._client.chat_postMessage(**post_kwargs)
-            self._channel_id = resp.get("channel") or self._channel_id
+            if not message_channel:
+                self._channel_id = resp.get("channel") or self._channel_id
             message_ts = resp["ts"]
             self._record_outbound()
             return message_ts
@@ -691,6 +697,9 @@ class SlackNotifier:
             self._record_outbound(e)
             log.error("Slack post failed (%s)", safe_error_type(e))
             if raise_on_error:
+                response = getattr(e, "response", None)
+                if thread_ts and response is not None and response.get("error") == "thread_not_found":
+                    raise SlackDeliveryError("MissingSlackThread") from None
                 raise delivery_error(e) from None
             return None
 

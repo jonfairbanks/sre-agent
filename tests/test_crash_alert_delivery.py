@@ -197,3 +197,102 @@ def test_delivery_drains_full_batches_without_retry_pause():
         await asyncio.wait_for(delivery._run(), timeout=1)
     asyncio.run(run())
     assert len(calls) == 2
+
+
+def rollout_payload(member="csi-attacher"):
+    return dict(PAYLOAD, rollout=dict(key="storage:uid:2:socket", namespace="storage",
+                                     name="manager", member=member, kind="DaemonSet",
+                                     generation=2, cause="Socket unavailable"))
+
+
+def test_concurrent_rollout_has_one_root_survives_restart_and_fences_stale_claims(db):
+    with ThreadPoolExecutor(max_workers=4) as workers:
+        assert all(workers.map(lambda n: db.enqueue_crash_alert(f"uid-{n}/app", rollout_payload()), range(8)))
+    restarted = PostgresDatabase(db._pool)
+    assert restarted.recorded_rollout("uid-0/app") == rollout_payload()["rollout"]
+    incident, = restarted.open_rollout_incidents()
+    assert incident["crash_count"] == 8
+    now = datetime.now(timezone.utc)
+    root, = db.claim_pending_notifications(now)
+    assert root["payload"]["incident_role"] == "root"
+    assert not db.bind_incident_thread(incident["id"], "C", "1.2", root["id"], attempts=2)
+    assert db.claim_pending_notifications(now) == []
+    assert db.bind_incident_thread(incident["id"], "C", "1.2", root["id"], attempts=1)
+    assert restarted.incident_thread(incident["id"]) == ("C", "1.2")
+    members = restarted.claim_pending_notifications(now)
+    assert len(members) == 7
+    assert all(r["payload"]["incident_role"] == "member" for r in members)
+
+
+def test_lost_parent_binding_falls_back_and_never_blocks_escalation(db):
+    for uid in ["one", "two"]:
+        assert db.enqueue_crash_alert(uid, rollout_payload())
+    incident, = db.open_rollout_incidents()
+    now = datetime.now(timezone.utc)
+    root, = db.claim_pending_notifications(now)
+    assert db.mark_notification_delivered(root["id"], "1", now, attempts=1)
+    assert db.observe_rollout(incident, "critical", "Replica loss", now)
+    critical, = db.claim_pending_notifications(now)
+    assert critical["payload"]["incident_role"] == "escalation"
+    db.mark_notification_delivered(critical["id"], "2", now, attempts=1)
+    member, = db.claim_pending_notifications(now + timedelta(seconds=121))
+    assert member["standalone"] and member["payload"]["incident_role"] == "member"
+
+
+def test_stale_health_cannot_close_new_crash_and_recovery_follows_delivery(db):
+    assert db.enqueue_crash_alert("first", rollout_payload())
+    old, = db.open_rollout_incidents()
+    assert db.enqueue_crash_alert("second", rollout_payload("csi-resizer"))
+    start = datetime.now(timezone.utc)
+    assert not db.observe_rollout(old, "healthy", "", start)
+    def observe(seconds, state="healthy", reason=""):
+        row, = db.open_rollout_incidents()
+        return db.observe_rollout(row, state, reason, start + timedelta(seconds=seconds))
+    assert observe(0, "critical", "Volume degraded")
+    assert not observe(15, "critical", "Volume degraded")
+    assert observe(30, "critical", "Volume degraded and replica lost")
+    assert not observe(45)
+    assert observe(60, "unknown", "Incomplete")
+    for t in (75, 90, 105, 120):
+        assert not observe(t)
+    latest, = db.open_rollout_incidents()
+    assert observe(135)
+    assert not db.observe_rollout(latest, "healthy", "", start + timedelta(seconds=136))
+    assert not db.open_rollout_incidents()
+    now = start + timedelta(seconds=140)
+    rows = db.claim_pending_notifications(now)
+    assert sorted(r["payload"]["incident_role"] for r in rows) == ["escalation"] * 3 + ["member", "root"]
+    assert db.claim_pending_notifications(now) == []
+    for row in rows:
+        db.mark_notification_delivered(row["id"], "2.1", now, attempts=row["attempts"])
+    recovery, = db.claim_pending_notifications(now + timedelta(minutes=3))
+    assert recovery["payload"]["incident_role"] == "recovery"
+    assert recovery["payload"]["severity"] == "ok"
+    assert "csi-resizer" in recovery["payload"]["message"]
+    assert db.enqueue_crash_alert("third", rollout_payload())
+    fresh, = db.open_rollout_incidents()
+    assert fresh["id"] != latest["id"]
+
+
+def test_full_incident_delivers_every_crash_plus_escalation_and_one_recovery(db):
+    for i in range(6):
+        assert db.enqueue_crash_alert(f"uid-{i}/app", dict(rollout_payload(), message=f"evidence {i}"))
+    assert db.enqueue_crash_alert("unrelated/app", dict(PAYLOAD, message="unrelated"))
+    now = datetime.now(timezone.utc)
+    client = Mock(enabled=True, _channel_id="CALERTS")
+    client.send_alert.side_effect = [f"{i}.2" for i in range(1, 10)]
+    delivery = NotificationDelivery(db, client, clock=lambda: now)
+    assert delivery.drain_once() == 7
+    calls = client.send_alert.call_args_list
+    assert {c.args[2] for c in calls} == {"unrelated"} | {f"evidence {i}" for i in range(6)}
+    assert [c.kwargs.get("thread_ts") for c in calls].count("1.2") == 5
+    assert "thread_ts" not in calls[0].kwargs and "thread_ts" not in calls[-1].kwargs
+    for seconds in range(0, 76, 15):
+        now += timedelta(seconds=15)
+        row, = db.open_rollout_incidents()
+        db.observe_rollout(row, "critical" if seconds == 0 else "healthy", "Unavailable", now)
+    assert delivery.drain_once() == 2
+    assert [c.args[0] for c in calls[-2:]] == ["critical", "ok"]
+    assert all("thread_ts" not in c.kwargs for c in calls[-2:])
+    assert not db.open_rollout_incidents()
+    assert delivery.drain_once() == 0

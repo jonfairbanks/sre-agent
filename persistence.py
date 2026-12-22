@@ -158,6 +158,22 @@ CREATE TABLE IF NOT EXISTS slack_inbox (
 );
 CREATE INDEX IF NOT EXISTS slack_inbox_pending ON slack_inbox (next_attempt_at)
     WHERE payload IS NOT NULL;
+CREATE TABLE IF NOT EXISTS rollout_incidents (
+    id text PRIMARY KEY,
+    incident_key text NOT NULL,
+    context jsonb NOT NULL,
+    members text[] NOT NULL,
+    crash_count integer NOT NULL DEFAULT 1,
+    created_at timestamptz NOT NULL,
+    last_check timestamptz,
+    healthy_since timestamptz,
+    last_alert text,
+    closed_at timestamptz,
+    root_channel text,
+    root_ts text
+);
+CREATE UNIQUE INDEX IF NOT EXISTS rollout_incidents_active
+    ON rollout_incidents (incident_key) WHERE closed_at IS NULL;
 CREATE TABLE IF NOT EXISTS crash_alert_dedup (
     alert_key text PRIMARY KEY,
     notification_id text NOT NULL UNIQUE,
@@ -235,6 +251,21 @@ class NullDatabase:
 
     def finding_history(self, fingerprint, limit=20):
         return []
+
+    def recorded_rollout(self, key):
+        return None
+
+    def open_rollout_incidents(self):
+        return []
+
+    def observe_rollout(self, row, state, reason, now):
+        return False
+
+    def incident_thread(self, incident_id):
+        return None
+
+    def bind_incident_thread(self, incident_id, channel, ts, notification_id, *, attempts):
+        return False
 
     def enqueue_crash_alert(self, key: str, payload: dict) -> bool:
         return False
@@ -767,6 +798,91 @@ class PostgresDatabase:
                                WHERE o.id=d.notification_id)""", (cutoff,),
         )
 
+        conn.execute(
+            """DELETE FROM rollout_incidents r WHERE closed_at < %s
+               AND NOT EXISTS (SELECT 1 FROM notification_outbox o
+                               WHERE o.payload->>'incident_id'=r.id)""", (cutoff,),
+        )
+
+    @staticmethod
+    def _join_rollout(conn, payload, now):
+        from psycopg.types.json import Jsonb
+
+        ctx = payload["rollout"]
+        row = conn.execute(
+            """INSERT INTO rollout_incidents AS r (id,incident_key,context,members,created_at)
+               VALUES (%s,%s,%s,ARRAY[%s]::text[],%s)
+               ON CONFLICT (incident_key) WHERE closed_at IS NULL DO UPDATE SET
+                 crash_count=r.crash_count+1, healthy_since=NULL,
+                 members=CASE WHEN r.members @> excluded.members THEN r.members
+                              ELSE r.members || excluded.members END
+               RETURNING id,crash_count""",
+            (str(uuid.uuid4()), ctx["key"], Jsonb(ctx), ctx["member"], now),
+        ).fetchone()
+        role = "root" if row["crash_count"] == 1 else "member"
+        title = "Rollout Crash Detected" if role == "root" else "Related Rollout Crash"
+        return {**payload, "incident_id": row["id"], "incident_role": role,
+                "title": f"{title} ({ctx['name']}, {ctx['cause']})"[:240]}
+
+    def recorded_rollout(self, key):
+        with self._pool.connection() as conn:
+            row = conn.execute(
+                """SELECT o.payload->'rollout' AS rollout FROM crash_alert_dedup d
+                   JOIN notification_outbox o ON d.notification_id=o.id WHERE d.alert_key=%s""",
+                (key,),
+            ).fetchone()
+        return row["rollout"] if row else None
+
+    def incident_thread(self, incident_id):
+        with self._pool.connection() as conn:
+            row = conn.execute(
+                "SELECT root_channel,root_ts FROM rollout_incidents WHERE id=%s AND root_ts IS NOT NULL",
+                (incident_id,),
+            ).fetchone()
+        return (row["root_channel"], row["root_ts"]) if row else None
+
+    def bind_incident_thread(self, incident_id, channel, ts, notification_id, *, attempts):
+        with self._pool.connection() as conn, conn.transaction():
+            lease = conn.execute(
+                """SELECT id FROM notification_outbox WHERE id=%s AND status='sending' AND attempts=%s
+                   AND payload->>'incident_role'='root' AND payload->>'incident_id'=%s FOR UPDATE""",
+                (notification_id, attempts, incident_id),
+            ).fetchone()
+            return bool(lease and conn.execute(
+                """UPDATE rollout_incidents SET root_channel=%s,root_ts=%s
+                   WHERE id=%s AND root_ts IS NULL RETURNING id""",
+                (channel, ts, incident_id),
+            ).fetchone())
+
+    def open_rollout_incidents(self):
+        with self._pool.connection() as conn:
+            return conn.execute("SELECT * FROM rollout_incidents WHERE closed_at IS NULL ORDER BY created_at").fetchall()
+
+    def observe_rollout(self, row, state, reason, now):
+        """Commit one fresh observation and its possible notification together."""
+        from psycopg.types.json import Jsonb
+        from rollout_incidents import transition, summary
+
+        since, alert, role = transition(row, state, reason, now)
+        with self._pool.connection() as conn, conn.transaction():
+            # Reject stale reads if another observer or a new crash raced the API calls.
+            updated = conn.execute(
+                """UPDATE rollout_incidents SET last_check=%s, healthy_since=%s, last_alert=%s, closed_at=%s
+                   WHERE id=%s AND closed_at IS NULL AND crash_count=%s
+                   AND last_check IS NOT DISTINCT FROM %s RETURNING id""",
+                (now, since, alert, now if role == "recovery" else None,
+                 row["id"], row["crash_count"], row["last_check"]),
+            ).fetchone()
+            if not updated or not role:
+                return False
+            event_id = str(uuid.uuid4())
+            conn.execute(
+                """INSERT INTO notification_outbox (id,session_id,payload,created_at,next_attempt_at)
+                   VALUES (%s,%s,%s,%s,%s)""",
+                (event_id, f"rollout-{event_id}", Jsonb(summary(row, role, alert)), now, now),
+            )
+            return True
+
     def enqueue_crash_alert(self, key: str, payload: dict) -> bool:
         """Atomically reserve one pod/container alert and queue its delivery."""
         from psycopg.types.json import Jsonb
@@ -784,6 +900,8 @@ class PostgresDatabase:
             ).fetchone()
             if not inserted:
                 return False
+            if payload.get("rollout"):
+                payload = self._join_rollout(conn, payload, now)
             conn.execute(
                 """INSERT INTO notification_outbox
                    (id,session_id,payload,created_at,next_attempt_at) VALUES (%s,%s,%s,%s,%s)""",
@@ -822,14 +940,24 @@ class PostgresDatabase:
         with self._pool.connection() as conn, conn.transaction():
             return conn.execute(
                 '''WITH due AS (
-                       SELECT id FROM notification_outbox
-                       WHERE (status='pending' AND next_attempt_at <= %s)
-                          OR (status='sending' AND lease_until <= %s)
-                       ORDER BY next_attempt_at,id FOR UPDATE SKIP LOCKED LIMIT %s
+                       SELECT n.id, n.created_at <= %s AS standalone FROM notification_outbox n
+                       WHERE ((n.status='pending' AND n.next_attempt_at <= %s)
+                          OR (n.status='sending' AND n.lease_until <= %s))
+                         AND (coalesce(n.payload->>'incident_role','') NOT IN ('member','recovery')
+                              OR n.created_at <= %s
+                              OR EXISTS (SELECT 1 FROM rollout_incidents r
+                                         WHERE r.id=n.payload->>'incident_id' AND r.root_ts IS NOT NULL))
+                         AND (n.payload->>'incident_role' IS DISTINCT FROM 'recovery'
+                              OR NOT EXISTS (SELECT 1 FROM notification_outbox prior
+                                  WHERE prior.payload->>'incident_id'=n.payload->>'incident_id'
+                                    AND prior.payload->>'incident_role' <> 'recovery'
+                                    AND prior.payload->>'type'='crash_alert' AND prior.status <> 'delivered'))
+                       ORDER BY n.next_attempt_at,n.id FOR UPDATE SKIP LOCKED LIMIT %s
                    ) UPDATE notification_outbox o
                      SET status='sending', attempts=attempts+1, lease_until=%s
-                     FROM due WHERE o.id=due.id RETURNING o.id,o.payload,o.attempts''',
-                (now, now, max(1, min(int(limit), 100)), now + timedelta(minutes=2)),
+                     FROM due WHERE o.id=due.id RETURNING o.id,o.payload,o.attempts,due.standalone''',
+                (now - timedelta(minutes=2), now, now, now - timedelta(minutes=2),
+                 max(1, min(int(limit), 100)), now + timedelta(minutes=2)),
             ).fetchall()
 
     def mark_notification_delivered(self, notification_id, message_ts, now, *, attempts=None):

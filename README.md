@@ -427,13 +427,34 @@ stay under 2,500 characters. Common credential patterns are redacted and Slack m
 block delivery. These excerpts are context, not a confirmed root cause. Clean
 exits, image-pull backoff, and old events do not trigger crash alerts.
 
-Pod and event signals share one notification per pod UID and container, retained
-for 30 days. A replacement pod can trigger a new alert; further crashes of the
-same container in the same pod are covered by scheduled health reports. The
-watcher uses the durable Slack outbox when Postgres is available, including
-retries after delivery failures and deduplication across SRE Agent restarts.
-Without Postgres, deduplication and pending retries last only for this process.
-Hourly reports remain independent and may include an already alerted crash.
+Pod and event signals share a 30-day deduplication key per pod UID and
+container. PostgreSQL stores pending alerts, evidence retries and Slack thread
+IDs across restarts. Without PostgreSQL the watcher sends individual alerts
+and keeps retries in memory. Scheduled reports remain independent.
+
+#### Rollout Incidents
+
+The first crash posts immediately as critical. During an active Deployment,
+DaemonSet or StatefulSet update, matching crashes can reply in its thread.
+Each reply keeps its own evidence and retry identity. Grouping requires verified
+controller ownership, a rollout generation and a matching connection failure
+in the failing container's logs. The watcher recognizes a missing Longhorn CSI
+socket and a refused manager connection as separate causes. Other workloads
+require matching container names and connection diagnostics.
+
+Unknown causes, missing rollout evidence, OOM kills and sustained loops stay
+visible in the channel. A new termination in a grouped container gets a fresh
+evidence check. Three or more restarts trigger a separate channel alert.
+If the root has no Slack binding after two minutes, replies can post individually.
+
+The watcher checks open incidents on arrival and every 15 seconds. Lost
+availability, failed rollouts and unverified health trigger channel alerts.
+Longhorn checks also cover CSI registrations, driver availability, volume
+health and read-write replica counts. The reader needs list access to CSINodes
+and Longhorn volumes and engines. An intentionally detached idle volume needs
+no running engine. A rollout still unhealthy after five minutes escalates.
+Recovery requires a minute of consecutive healthy checks without a new grouped
+crash. A stale check cannot close the incident.
 
 Watches resume from their resource version after disconnects and relist when
 Kubernetes expires that version. Startup lists catch current failures and restart

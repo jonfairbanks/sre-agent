@@ -11,6 +11,7 @@ import time
 from kubernetes import client as k8s_client, watch
 from kubernetes.client.exceptions import ApiException
 from urllib3.exceptions import HTTPError
+from rollout_incidents import POLL_SECONDS, classify
 from slack_health import safe_error_type
 from tools.k8s_client import core_v1, init_client
 
@@ -312,11 +313,13 @@ def collect_crash_evidence(client_factory, *, uid, namespace, pod_name, containe
 
 class CrashWatcher:
     def __init__(self, db, notifier, delivery=None, *, client_factory=core_v1,
-                 watch_factory=watch.Watch, clock=None, evidence_collector=None):
+                 watch_factory=watch.Watch, clock=None, evidence_collector=None, rollout_signals=None):
         self.db, self.notifier, self.delivery = db, notifier, delivery
         self.client_factory, self.watch_factory = client_factory, watch_factory
         self.clock = clock or (lambda: datetime.now(timezone.utc))
         self._stop = threading.Event()
+        self._check_rollouts = threading.Event()
+        self.signals = rollout_signals
         self._lock = threading.Lock()
         self._threads = []
         self._seen = {}
@@ -342,6 +345,22 @@ class CrashWatcher:
             cutoff = self.clock() - timedelta(days=30)
             self._evidence_payloads = {k: v for k, v in self._evidence_payloads.items() if v[0] >= cutoff}
             cached = self._evidence_payloads.get(key)
+            original = None
+            if self.db.available and self.signals is not None:
+                original = cached[1].get("rollout") if cached else self.db.recorded_rollout(key)
+                if original:
+                    # A grouped restart must never swallow a later failure in the
+                    # same container. Recollect the new termination's evidence.
+                    term, _ = _termination(observed_pod, container)
+                    finished = _finished_at(term)
+                    failure = term.reason if term and term.reason else reason
+                    if failure not in ("Error", "CrashLoopBackOff"):
+                        key += "/escalated/" + failure
+                    elif (restarts or 0) >= 3:
+                        key += "/escalated/loop"
+                    elif finished and not _same_finished_at(finished, original.get("finished_at")):
+                        key += "/termination/" + finished
+                    cached = self._evidence_payloads.get(key)
             if cached:
                 payload = cached[1]
             else:
@@ -377,10 +396,27 @@ class CrashWatcher:
                         "events_available": evidence.events_available,
                         "summary": summary, "capture_count": 0,
                     }
+                if self.db.available and self.signals is not None:
+                    try:
+                        rollout = classify(self.signals, namespace, pod_name, uid, container,
+                                           reason, restarts, evidence, observed_pod)
+                        if rollout:
+                            term, _ = _termination(observed_pod, container)
+                            rollout["finished_at"] = (_finished_at(term)
+                                                      or getattr(evidence, "expected_finished_at", None))
+                            payload["rollout"] = rollout
+                    except Exception as error:
+                        log.warning("Sending standalone crash alert (%s)", safe_error_type(error))
                 # Cache only after durable enqueue succeeds below, so a failed
                 # enqueue remains retryable without marking the alert delivered.
             if self.db.available:
                 queued = self.db.enqueue_crash_alert(key, payload)
+                if not queued and original and key == f"{uid}/{container}":
+                    # A relist can see a finished rollout. Keep the durable identity
+                    # so a subsequent failure still bypasses the original key.
+                    payload = {**payload, "rollout": original}
+                if queued and payload.get("rollout"):
+                    self._check_rollouts.set()
                 self._evidence_payloads[key] = (self.clock(), payload)
                 if queued:
                     log.info("Crash alert queued (namespace=%s, pod=%s, container=%s)",
@@ -492,6 +528,27 @@ class CrashWatcher:
             with self._lock:
                 self._retry_memory()
 
+    def _reconcile_rollouts(self):
+        for row in self.db.open_rollout_incidents():
+            if self._stop.is_set():
+                break
+            try:
+                state, reason = self.signals.inspect(row["context"], row["members"])
+            except Exception:
+                state, reason = "unknown", "Rollout health check failed"
+            if self.db.observe_rollout(row, state, reason, self.clock()) and self.delivery is not None:
+                self.delivery.wake()
+
+    def _monitor_rollouts(self):
+        while not self._stop.is_set():
+            self._check_rollouts.clear()
+            try:
+                self._reconcile_rollouts()
+            except Exception as error:
+                log.warning("Rollout check deferred (%s)", safe_error_type(error))
+            if not self._stop.is_set():
+                self._check_rollouts.wait(POLL_SECONDS)
+
     async def start(self):
         if self._threads:
             return
@@ -499,6 +556,10 @@ class CrashWatcher:
         for kind in ("pods", "events"):
             thread = threading.Thread(target=self._consume, args=(kind,), daemon=True,
                                       name=f"crash-watch-{kind}")
+            self._threads.append(thread)
+            thread.start()
+        if self.db.available and self.signals is not None:
+            thread = threading.Thread(target=self._monitor_rollouts, daemon=True, name="rollout-health")
             self._threads.append(thread)
             thread.start()
         if not self.db.available:
@@ -510,5 +571,6 @@ class CrashWatcher:
 
     async def stop(self):
         self._stop.set()
+        self._check_rollouts.set()
         await asyncio.gather(*(asyncio.to_thread(t.join) for t in self._threads))
         self._threads.clear()
