@@ -1,3 +1,7 @@
+{{- $rolling := eq .Values.strategy.type "RollingUpdate" -}}
+{{- if and $rolling (ne .Values.readinessProbe.httpGet.path "/ready") -}}
+  {{- fail "Rolling updates require the /ready probe" -}}
+{{- end -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -7,6 +11,9 @@ metadata:
     {{- include "sre-agent.labels" . | nindent 4 }}
 spec:
   replicas: {{ .Values.replicaCount }}
+  {{- if $rolling }}
+  minReadySeconds: 10
+  {{- end }}
   strategy:
     {{- toYaml .Values.strategy | nindent 4 }}
   selector:
@@ -49,7 +56,17 @@ spec:
             - name: http
               containerPort: 8080
               protocol: TCP
+          {{- if $rolling }}
+          lifecycle:
+            preStop:
+              exec:
+                command: ["sleep", "5"]
+          {{- end }}
           env:
+            {{- if $rolling }}
+            - name: SRE_ROLLING_UPDATE
+              value: "true"
+            {{- end }}
             {{- if .Values.config.alertTimezone }}
             - name: ALERT_TIMEZONE
               value: {{ .Values.config.alertTimezone | quote }}

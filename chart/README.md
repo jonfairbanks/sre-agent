@@ -105,3 +105,26 @@ names and verbs; do not use wildcards.
 Helm release inspection uses Helm’s Secret-backed release store. These roles
 do not grant that access; separately scoped storage permissions are needed
 for those commands. Writable Helm cache paths do not change RBAC authority.
+
+## Rolling Updates
+
+Keep the default `Recreate` strategy for the first deployment of an image
+with shared Slack intake and worker leadership. Verify that `/ready` returns
+200 and `/api/status` reports a healthy leader before enabling overlap.
+Use PostgreSQL with session affinity for advisory locks, both Slack tokens,
+and a single steady replica. Transaction-pooling proxies cannot preserve
+session locks.
+
+For subsequent releases, use `RollingUpdate` with `maxUnavailable: 0`,
+`maxSurge: 1`, a readiness probe on `/ready` and enough termination time
+for active requests. Keep startup and liveness on `/health`. The chart
+waits for ten seconds of readiness and allows five seconds for endpoint
+removal before termination. Rolling mode refuses in-memory fallback.
+
+Slack intake stores only the fields needed to dispatch a mention or button
+action. Dispatch clears the payload, and later deliveries prune completed
+keys older than seven days. Both pods can receive Slack events. One owns
+the scheduler and crash watcher, and a healthy standby can serve requests.
+Graceful shutdown drains accepted work. A forced kill after dispatch can
+interrupt an agent run. Check its session and audit history before retrying
+any operation with external effects.

@@ -13,10 +13,14 @@ database is unreachable at startup, the process falls back to in-memory
 equivalents and logs loudly rather than refusing to boot. The bot runs *inside*
 the cluster hosting its own database, so a cluster problem must not also take
 away the operator's ability to ask the bot about it. ``/health`` reports which
-mode is live so the degradation is never silent.
+mode is live. Rolling deployments require the shared backend and explicitly
+reject this fallback before starting any consumers.
 """
 from __future__ import annotations
 
+from concurrent.futures import Future
+from contextlib import contextmanager, nullcontext
+from threading import local
 import hashlib
 import logging
 import re
@@ -146,6 +150,14 @@ CREATE TABLE IF NOT EXISTS notification_outbox (
     message_ts text,
     last_error_type text
 );
+CREATE TABLE IF NOT EXISTS slack_inbox (
+    delivery_key text PRIMARY KEY,
+    payload jsonb,
+    received_at timestamptz NOT NULL DEFAULT now(),
+    next_attempt_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS slack_inbox_pending ON slack_inbox (next_attempt_at)
+    WHERE payload IS NOT NULL;
 CREATE TABLE IF NOT EXISTS crash_alert_dedup (
     alert_key text PRIMARY KEY,
     notification_id text NOT NULL UNIQUE,
@@ -180,6 +192,9 @@ class NullDatabase:
 
     def save_session(self, session: dict) -> None:
         pass
+
+    def claim_session(self, session: dict, expected_statuses: list[str], *, new=False):
+        return None
 
     def load_session(self, session_id: str) -> Optional[dict]:
         return None
@@ -250,6 +265,43 @@ class NullDatabase:
         return []
 
 
+_handoff = local()
+
+
+@contextmanager
+def slack_handoff(pool):
+    """Commit the receipt, session claim and decision audit together.
+
+    A failed submission leaves the inbox item pending. A submitted worker waits
+    for commit before doing any work. Never share this connection across threads.
+    """
+    committed = Future()
+    try:
+        with pool.connection(timeout=2) as conn, conn.transaction():
+            _handoff.connection = conn
+            _handoff.committed = committed
+            yield conn
+    except BaseException:
+        committed.set_result(False)
+        raise
+    else:
+        committed.set_result(True)
+    finally:
+        _handoff.connection = _handoff.committed = None
+
+
+def submit_slack_work(executor, function, *args):
+    committed = getattr(_handoff, "committed", None)
+    if committed is None:
+        return executor.submit(function, *args)
+
+    def run_after_commit():
+        if committed.result():
+            function(*args)
+
+    return executor.submit(run_after_commit)
+
+
 class PostgresDatabase:
     """Postgres-backed state. All SQL is parameterized; no value interpolation."""
 
@@ -272,12 +324,16 @@ class PostgresDatabase:
 
     # -- sessions ---------------------------------------------------------
 
-    def save_session(self, session: dict) -> None:
+    def _session_connection(self):
+        current = getattr(_handoff, "connection", None)
+        return nullcontext(current) if current is not None else self._pool.connection()
+
+    def save_session(self, session: dict):
         """Write-through upsert of a session's durable fields."""
         from psycopg.types.json import Jsonb
 
-        with self._pool.connection() as conn:
-            conn.execute(
+        with self._session_connection() as conn:
+            row = conn.execute(
                 """
                 INSERT INTO sessions (
                     id, thread_id, status, source, pending_decisions,
@@ -295,7 +351,9 @@ class PostgresDatabase:
                     slack_message_ts = EXCLUDED.slack_message_ts,
                     slack_channel    = EXCLUDED.slack_channel,
                     slack_thread_ts  = EXCLUDED.slack_thread_ts,
-                    updated_at       = now()
+                    updated_at       = clock_timestamp()
+                WHERE sessions.updated_at = %s
+                RETURNING updated_at
                 """,
                 (
                     session["id"],
@@ -309,16 +367,40 @@ class PostgresDatabase:
                     session.get("slack_message_ts"),
                     session.get("slack_channel"),
                     session.get("slack_thread_ts"),
+                    session.get("updated_at"),
                 ),
-            )
+            ).fetchone()
+            if row is None:
+                raise RuntimeError("Session ownership changed")
+            return row["updated_at"]
+
+    def claim_session(self, session: dict, expected_statuses: list[str], *, new=False):
+        """Atomically claim one run; a stale approval cannot resume a newer pause."""
+        with self._session_connection() as conn:
+            if new:
+                row = conn.execute(
+                    """INSERT INTO sessions (id, thread_id, status, source,
+                              slack_channel, slack_thread_ts)
+                       VALUES (%s, %s, 'running', %s, %s, %s)
+                       ON CONFLICT (id) DO NOTHING RETURNING updated_at""",
+                    (session['id'], session['thread_id'], session.get('source', 'api'),
+                     session.get('slack_channel'), session.get('slack_thread_ts')),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    """UPDATE sessions SET status='running', updated_at=clock_timestamp()
+                       WHERE id=%s AND status=ANY(%s) AND updated_at=%s RETURNING updated_at""",
+                    (session['id'], expected_statuses, session.get('updated_at')),
+                ).fetchone()
+            return row["updated_at"] if row else None
 
     def load_session(self, session_id: str) -> Optional[dict]:
-        with self._pool.connection() as conn:
+        with self._session_connection() as conn:
             cur = conn.execute(
                 """
                 SELECT id, thread_id, status, source, pending_decisions,
                        pending_actions, interrupt_data, last_response,
-                       slack_message_ts, slack_channel, slack_thread_ts
+                       slack_message_ts, slack_channel, slack_thread_ts, updated_at
                   FROM sessions
                  WHERE id = %s
                 """,
@@ -343,7 +425,7 @@ class PostgresDatabase:
         """Append one immutable HITL decision record."""
         from psycopg.types.json import Jsonb
 
-        with self._pool.connection() as conn:
+        with self._session_connection() as conn:
             conn.execute(
                 """
                 INSERT INTO hitl_audit (
@@ -569,7 +651,7 @@ class PostgresDatabase:
     def ack_report(self, report_id: str, hours: int) -> int:
         """Suppress every finding in a report for ``hours``. Returns rows acked."""
         until = datetime.now(timezone.utc) + timedelta(hours=hours)
-        with self._pool.connection() as conn, conn.transaction():
+        with self._session_connection() as conn, conn.transaction():
             conn.execute('LOCK TABLE finding_aliases IN SHARE MODE')
             cur = conn.execute(
                 "SELECT fingerprints FROM monitor_reports WHERE report_id = %s",
@@ -792,7 +874,7 @@ class PostgresDatabase:
         if not re.fullmatch(r'[a-f0-9]{64}', fingerprint_hash):
             return False
         now = datetime.now(timezone.utc)
-        with self._pool.connection() as conn, conn.transaction():
+        with self._session_connection() as conn, conn.transaction():
             conn.execute('LOCK TABLE finding_aliases IN SHARE MODE')
             row = conn.execute('SELECT fingerprints FROM monitor_reports WHERE report_id=%s',
                                (report_id,)).fetchone()

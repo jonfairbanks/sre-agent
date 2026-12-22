@@ -32,6 +32,7 @@ from config import (
     make_agent_config,
 )
 from response_text import response_text
+from persistence import submit_slack_work
 from slack_health import SlackRuntimeHealth, SafeSocketLogger, SafeWebLogger, install_socket_health, safe_error_type
 
 load_dotenv()
@@ -82,23 +83,27 @@ class Session:
     slack_thread_ts: Optional[str] = None  # thread to reply in
     pending_hitl_actor: Optional[str] = None      # set on click, cleared on finalize
     pending_hitl_approved: Optional[bool] = None  # set on click, cleared on finalize
+    updated_at: Any = field(default=None, repr=False)
     # Each connection owns a bounded queue, used only on the server event loop.
     subscribers: set[asyncio.Queue] = field(default_factory=set, repr=False)
     terminal_event: Optional[dict] = field(default=None, repr=False)
 
+    def outcome(self):
+        if self.status == SessionStatus.DONE:
+            return {"type": "done", "data": self.last_response}
+        if self.status == SessionStatus.INTERRUPTED:
+            return {"type": "interrupt", "data": self.interrupt_data}
+        if self.status == SessionStatus.ERROR:
+            return self.terminal_event or {
+                "type": "error", "data": "The agent run failed. Start a new request.",
+            }
+        return None
+
     def subscribe(self) -> asyncio.Queue:
         queue = asyncio.Queue(maxsize=32)
         self.subscribers.add(queue)
-        # Reconnects recover the current outcome without consuming another
-        # connection's events. Running sessions wait for their next event.
-        if self.status == SessionStatus.DONE:
-            queue.put_nowait({"type": "done", "data": self.last_response})
-        elif self.status == SessionStatus.INTERRUPTED:
-            queue.put_nowait({"type": "interrupt", "data": self.interrupt_data})
-        elif self.status == SessionStatus.ERROR:
-            queue.put_nowait(self.terminal_event or {
-                "type": "error", "data": "The agent run failed. Start a new request.",
-            })
+        if event := self.outcome():
+            queue.put_nowait(event)
         return queue
 
     async def publish(self, event: dict) -> None:
@@ -113,6 +118,7 @@ class Session:
     def to_row(self) -> dict:
         """Durable fields only. Subscribers and event snapshots stay in memory."""
         return {
+            "updated_at": self.updated_at,
             "id": self.id,
             "thread_id": self.thread_id,
             "status": self.status.value,
@@ -130,6 +136,7 @@ class Session:
     def from_row(cls, row: dict) -> "Session":
         """Rebuild a session from Postgres without active subscribers."""
         return cls(
+            updated_at=row.get("updated_at"),
             id=row["id"],
             thread_id=row["thread_id"],
             status=SessionStatus(row["status"]),
@@ -153,22 +160,23 @@ _crash_watcher = None
 _db = None         # set in lifespan (persistence.PostgresDatabase | NullDatabase)
 _delivery = None
 _slack_handler = None
+_slack_inbox = None
+_leadership = None
 _slack_shutdown = threading.Event()
 _slack_health = SlackRuntimeHealth()
 
 
 def _save(session: Session) -> None:
-    """Write a session through to Postgres.
-
-    Best-effort by design: losing durability is bad, but it must never take down
-    an in-flight cluster diagnosis. Failures are logged and surfaced by /health.
-    """
+    """Persist before exposing a pause or outcome; stale writers fail closed."""
     if _db is None:
         return
     try:
-        _db.save_session(session.to_row())
+        version = _db.save_session(session.to_row())
+        if version is not None:
+            session.updated_at = version
     except Exception:
-        log.exception("Failed to persist session %s", session.id)
+        log.error("Failed to persist session %s", session.id)
+        raise
 
 
 def _track(session: Session) -> Session:
@@ -178,30 +186,39 @@ def _track(session: Session) -> Session:
 
 
 def _recover_session(session_id: str) -> Optional[Session]:
-    """Return a session from memory, falling back to Postgres.
-
-    This is what makes a Slack Approve button survive a pod restart: the
-    langgraph checkpoint still holds the interrupted graph under `thread_id`, so
-    once the Session row is rehydrated the resume proceeds normally.
-    """
-    if session_id in _sessions:
-        return _sessions[session_id]
-    if _db is None:
-        return None
-    try:
-        row = _db.load_session(session_id)
-    except Exception:
-        log.exception("Failed to load session %s", session_id)
-        return None
+    """Read durable state on every request, including on the previous owner pod."""
+    if _db is None or _db.available is not True:
+        return _sessions.get(session_id)
+    # Database errors must fail closed, never fall back to a stale approval.
+    row = _db.load_session(session_id)
     if not row:
         return None
-    session = Session.from_row(row)
-    _sessions[session_id] = session
-    log.info(
-        "Recovered session %s from Postgres (status=%s, pending=%d)",
-        session.id, session.status, session.pending_decisions,
-    )
-    return session
+    local = _sessions.get(session_id)
+    if (local is not None and local.updated_at == row.get("updated_at")
+            and local.status.value == row["status"]):
+        return local
+    return Session.from_row(row)
+
+
+_session_claim_lock = threading.Lock()
+
+
+def _claim_session(session: Session, expected: tuple, *, new=False) -> bool:
+    """Reserve execution before auditing, sending messages, or submitting work."""
+    with _session_claim_lock:
+        if _db is not None and _db.available is True:
+            version = _db.claim_session(session.to_row(), [s.value for s in expected], new=new)
+            if not version:
+                return False
+            session.updated_at = version
+        else:
+            current = _sessions.get(session.id)
+            if (new and current is not None) or (not new and session.status not in expected):
+                return False
+        session.status = SessionStatus.RUNNING
+        session.terminal_event = None
+        _sessions[session.id] = session
+        return True
 
 
 def _get_session(session_id: str) -> Session:
@@ -656,7 +673,7 @@ def _run_structured_health_check_for_slack(text: str, session: Session, client, 
 
         # Share observation order with scheduled checks. Manual observations
         # advance findings, while check_no=0 leaves digest cadence unchanged.
-        lock = _scheduler._check_lock if _scheduler is not None else nullcontext()
+        lock = _scheduler.observation_lock() if _scheduler is not None else nullcontext()
         with lock:
             report, data = run_structured_health_check()
             durable = _db is not None and _db.available
@@ -737,7 +754,7 @@ def _resume_for_slack(command, session: Session, client):
 
 def _start_slack_bolt(main_loop: asyncio.AbstractEventLoop):
     """Start the Slack Bolt Socket Mode handler in a background thread."""
-    global _slack_handler
+    global _slack_handler, _slack_inbox
     bot_token = os.getenv("SLACK_BOT_TOKEN", "")
     app_token = os.getenv("SLACK_APP_TOKEN", "")
     if not bot_token or not app_token:
@@ -754,14 +771,10 @@ def _start_slack_bolt(main_loop: asyncio.AbstractEventLoop):
             return
         bolt = App(token=bot_token, logger=SafeWebLogger())
         from finding_mutes import register_finding_mute_actions
-        register_finding_mute_actions(bolt, _db, _approver_allowed)
+        handle_mute = register_finding_mute_actions(bolt, _db, _approver_allowed)
 
         @bolt.event("app_mention")
         def handle_mention(event, body, client):
-            # Ignore Slack delivery retries — the first invocation is already in-flight
-            if body.get("headers", {}).get("x-slack-retry-num"):
-                return
-
             # Strip the @mention from the text
             text = re.sub(r"<@[A-Z0-9]+>", "", event.get("text", "")).strip()
             if not text:
@@ -778,32 +791,25 @@ def _start_slack_bolt(main_loop: asyncio.AbstractEventLoop):
             session_id = f"slack-{thread_ts}"
 
             session = _recover_session(session_id)
-            if session is None:
-                session = _track(Session(
-                    id=session_id,
-                    thread_id=session_id,
-                    source="slack",
-                    status=SessionStatus.RUNNING,
-                    slack_channel=channel,
-                    slack_thread_ts=thread_ts,
-                ))
-            else:
-                if session.status in (SessionStatus.RUNNING, SessionStatus.INTERRUPTED):
-                    log.info("Ignoring duplicate Slack event for session %s (status=%s)", session_id, session.status)
-                    return
-                session.status = SessionStatus.RUNNING
-                session.slack_channel = channel
-                session.slack_thread_ts = thread_ts
-                _save(session)
+            new_session = session is None
+            if new_session:
+                session = Session(id=session_id, thread_id=session_id, source="slack",
+                                  slack_channel=channel, slack_thread_ts=thread_ts)
+            if not _claim_session(session, (SessionStatus.IDLE, SessionStatus.DONE,
+                                            SessionStatus.ERROR), new=new_session):
+                log.info("Ignoring busy Slack session %s", session_id)
+                return
+            session.slack_channel = channel
+            session.slack_thread_ts = thread_ts
+            _save(session)
 
             log.info("Slack mention received")
-            # Submit to executor so this handler returns immediately (prevents Slack retries).
             # Only new top-level checks use the structured cluster-wide path.
             # Replies can refer to a report's specific resource and need its context.
             if thread_ts == event["ts"] and _HEALTH_CHECK_RE.search(text):
-                _executor.submit(_run_structured_health_check_for_slack, text, session, client, channel, thread_ts)
+                submit_slack_work(_executor, _run_structured_health_check_for_slack, text, session, client, channel, thread_ts)
             else:
-                _executor.submit(_run_for_slack, text, session, client, channel, thread_ts, event["ts"])
+                submit_slack_work(_executor, _run_for_slack, text, session, client, channel, thread_ts, event["ts"])
 
         @bolt.event("message")
         def acknowledge_message():
@@ -862,64 +868,45 @@ def _start_slack_bolt(main_loop: asyncio.AbstractEventLoop):
                     f"(status={session.status.value})."
                 )
                 return None
+            clicked_ts = (body.get("container", {}).get("message_ts")
+                          or body.get("message", {}).get("ts"))
+            if not clicked_ts or clicked_ts != session.slack_message_ts:
+                deny(":warning: This approval belongs to an earlier request.")
+                return None
+            if not _claim_session(session, (SessionStatus.INTERRUPTED,)):
+                deny(":warning: This request is already being handled.")
+                return None
             return session, actor, actor_id
+
+        def _decide(body, client, verb):
+            resolved = _resolve_click(body, client, verb)
+            if resolved is None:
+                return
+            session, actor, actor_id = resolved
+            _audit(session, verb, actor=actor, actor_id=actor_id)
+            approved = verb == "approve"
+            if _notifier and session.slack_message_ts:
+                _notifier.mark_hitl_processing(
+                    session.slack_message_ts, actor, "Approval" if approved else "Rejection")
+            session.pending_hitl_actor = actor
+            session.pending_hitl_approved = approved
+            decision = {"type": verb} if approved else {"type": verb, "message": ""}
+            command = Command(resume={"decisions": [decision] * session.pending_decisions})
+            if session.source == "slack":
+                submit_slack_work(_executor, _resume_for_slack, command, session, client)
+            else:
+                submit_slack_work(_executor, _resume_agent_sync, _agent, command,
+                                  make_agent_config(session.thread_id), session, main_loop)
 
         @bolt.action("sre_approve")
         def handle_approve(ack, body, client):
             ack()
-            resolved = _resolve_click(body, client, "approve")
-            if resolved is None:
-                return
-            session, actor, actor_id = resolved
-            log.info("Slack approve from %s for session %s", actor, session.id)
-            _audit(session, "approve", actor=actor, actor_id=actor_id)
-
-            if _notifier and session.slack_message_ts:
-                _notifier.mark_hitl_processing(session.slack_message_ts, actor, "Approval")
-            session.pending_hitl_actor = actor
-            session.pending_hitl_approved = True
-            _save(session)
-
-            if session.source == "slack":
-                session.status = SessionStatus.RUNNING
-                _save(session)
-                _executor.submit(
-                    _resume_for_slack,
-                    Command(resume={"decisions": [{"type": "approve"}] * session.pending_decisions}),
-                    session,
-                    client,
-                )
-            else:
-                _do_approve(session, main_loop)
+            _decide(body, client, "approve")
 
         @bolt.action("sre_reject")
         def handle_reject(ack, body, client):
             ack()
-            resolved = _resolve_click(body, client, "reject")
-            if resolved is None:
-                return
-            session, actor, actor_id = resolved
-            log.info("Slack reject from %s for session %s", actor, session.id)
-            _audit(session, "reject", actor=actor, actor_id=actor_id)
-
-            reason = ""
-            if _notifier and session.slack_message_ts:
-                _notifier.mark_hitl_processing(session.slack_message_ts, actor, "Rejection")
-            session.pending_hitl_actor = actor
-            session.pending_hitl_approved = False
-            _save(session)
-
-            if session.source == "slack":
-                session.status = SessionStatus.RUNNING
-                _save(session)
-                _executor.submit(
-                    _resume_for_slack,
-                    Command(resume={"decisions": [{"type": "reject", "message": reason}] * session.pending_decisions}),
-                    session,
-                    client,
-                )
-            else:
-                _do_reject(session, reason, main_loop)
+            _decide(body, client, "reject")
 
         @bolt.action("sre_ack")
         def handle_ack(ack, body, client):
@@ -965,6 +952,14 @@ def _start_slack_bolt(main_loop: asyncio.AbstractEventLoop):
                 except Exception:
                     log.warning("Could not confirm report acknowledgement")
 
+        if _db is not None and _db.kind == "postgres":
+            from slack_inbox import SlackInbox
+            _slack_inbox = SlackInbox(_db._pool, bolt.client, handle_mention, {
+                "sre_approve": handle_approve, "sre_reject": handle_reject,
+                "sre_ack": handle_ack, "sre_ignore_finding": handle_mute,
+            })
+            bolt.use(_slack_inbox.receive)
+
         handler = SocketModeHandler(bolt, app_token, logger=SafeSocketLogger(_slack_health))
         _slack_handler = handler
         install_socket_health(handler, _slack_health)
@@ -976,6 +971,8 @@ def _start_slack_bolt(main_loop: asyncio.AbstractEventLoop):
         if _slack_shutdown.is_set():
             handler.close()
         else:
+            if _slack_inbox is not None:
+                _slack_inbox.thread.start()
             _slack_health.status()
     except Exception as error:
         _slack_health.socket_error(error)
@@ -992,7 +989,8 @@ from contextlib import asynccontextmanager
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global _notifier, _agent, _scheduler, _db, _delivery, _slack_health, _slack_handler, _crash_watcher
+    global _notifier, _agent, _scheduler, _db, _delivery, _crash_watcher, _leadership
+    global _slack_health, _slack_handler, _slack_inbox, _executor
 
     from llm import validate_provider_credentials
     validate_provider_credentials()
@@ -1001,6 +999,15 @@ async def lifespan(app: FastAPI):
     #    agent, session table, audit log, and scheduler all share one pool.
     from persistence import init_persistence
     checkpointer, store, _db = init_persistence(DATABASE_URL)
+
+    # Never start a second independent consumer on a memory fallback.
+    if os.getenv("SRE_ROLLING_UPDATE") == "true" and not (
+        _db.available and os.getenv("SLACK_APP_TOKEN") and os.getenv("SLACK_BOT_TOKEN")
+    ):
+        _db.close()
+        raise RuntimeError("Rolling updates require PostgreSQL and Slack Socket Mode")
+    _executor = ThreadPoolExecutor(max_workers=4)
+    _slack_inbox = _leadership = None
 
     # 2. Slack notifier
     from slack_notifier import make_notifier
@@ -1025,29 +1032,30 @@ async def lifespan(app: FastAPI):
         extra_tools=[slack_tool, *history_tools], checkpointer=checkpointer, store=store
     )
 
-    # 5. Slack Bolt Socket Mode in background thread
-    main_loop = asyncio.get_event_loop()
-    slack_thread = threading.Thread(target=_start_slack_bolt, args=(main_loop,), daemon=True)
-    slack_thread.start()
-
-    # 6. Monitoring scheduler. MONITORING_ENABLED is now actually honoured — it
-    #    was previously documented and set in the manifest but read by no code,
-    #    so scheduled checks ran regardless of the flag.
+    # Start shared workers before accepting Slack requests.
     from scheduler import MonitoringScheduler
+    from config import CRASH_WATCH_ENABLED
+    from crash_watcher import CrashWatcher
+    from worker_leadership import WorkerLeadership
     interval = int(os.getenv("MONITOR_INTERVAL_MINUTES", "30"))
-    _scheduler = MonitoringScheduler(_agent, _notifier, interval_minutes=interval, db=_db, delivery=_delivery)
+    _scheduler = MonitoringScheduler(_agent, _notifier, interval_minutes=interval,
+                                     db=_db, delivery=_delivery, database_url=DATABASE_URL if _db.available else "")
+    _crash_watcher = CrashWatcher(_db, _notifier, _delivery)
     if _delivery is not None:
         await _delivery.start()
     if MONITORING_ENABLED:
-        await _scheduler.start()
-    else:
-        log.info("MONITORING_ENABLED is false — scheduled health checks not started")
+        if DATABASE_URL and _db.available:
+            _leadership = WorkerLeadership(
+                DATABASE_URL, _scheduler, _crash_watcher if CRASH_WATCH_ENABLED else None)
+            await _leadership.start()
+        else:
+            await _scheduler.start()
+            if CRASH_WATCH_ENABLED:
+                await _crash_watcher.start()
 
-    from config import CRASH_WATCH_ENABLED
-    from crash_watcher import CrashWatcher
-    _crash_watcher = CrashWatcher(_db, _notifier, _delivery)
-    if MONITORING_ENABLED and CRASH_WATCH_ENABLED:
-        await _crash_watcher.start()
+    main_loop = asyncio.get_running_loop()
+    slack_thread = threading.Thread(target=_start_slack_bolt, args=(main_loop,), daemon=True)
+    slack_thread.start()
 
     if _notifier.enabled:
         from slack_notifier import dashboard_link
@@ -1072,18 +1080,25 @@ async def lifespan(app: FastAPI):
         yield
     finally:
         _slack_shutdown.set()
-        # Stop collectors together so watch timeouts do not delay the check
-        # drain. Both must finish before delivery and Postgres are closed.
-        await asyncio.gather(*(worker.stop() for worker in (_crash_watcher, _scheduler)
-                               if worker is not None))
-        if _delivery is not None:
-            await _delivery.stop()
         if _slack_handler is not None:
             try:
                 await asyncio.to_thread(_slack_handler.close)
             except Exception as error:
                 log.warning("Slack Socket Mode shutdown failed (%s)", safe_error_type(error))
-        await asyncio.to_thread(slack_thread.join, 5)
+        await asyncio.to_thread(slack_thread.join)
+        if _slack_inbox is not None:
+            await asyncio.to_thread(_slack_inbox.stop)
+        if _leadership is not None:
+            await _leadership.stop()
+            # A standby can also have manual checks in flight.
+            await _scheduler.stop()
+        else:
+            await asyncio.gather(*(worker.stop() for worker in (_crash_watcher, _scheduler)
+                                   if worker is not None))
+        # Let accepted work finish while Slack delivery and the database are available.
+        await asyncio.to_thread(_executor.shutdown, wait=True)
+        if _delivery is not None:
+            await _delivery.stop()
         _slack_health._client = None
         _slack_health.socket_state("stopped")
         if _db is not None:
@@ -1150,10 +1165,32 @@ def health():
     }
 
 
+@app.get("/ready")
+def ready():
+    """Gate traffic on shared state and intake, without requiring leadership."""
+    if _slack_shutdown.is_set() or not _db or _db.kind != "postgres":
+        raise HTTPException(503, "Durable state unavailable")
+    if MONITORING_ENABLED:
+        election = _leadership.status() if _leadership else {}
+        if not election.get("running") or not election.get("healthy"):
+            raise HTTPException(503, "Worker coordination unavailable")
+    if not (_slack_inbox and _slack_inbox.thread.is_alive()
+            and _slack_health.status()["socket"]["connected"]):
+        raise HTTPException(503, "Slack intake unavailable")
+    try:
+        with _db._pool.connection(timeout=1) as conn, conn.transaction():
+            conn.execute("SET LOCAL statement_timeout = '1s'")
+            conn.execute("SELECT delivery_key FROM slack_inbox LIMIT 1")
+    except Exception:
+        raise HTTPException(503, "Durable state unavailable") from None
+    return {"status": "ready"}
+
+
 @app.get("/api/status")
 def runtime_status():
     """Operational status may query durable storage; /health remains liveness."""
     result = health()
+    result["worker_leadership"] = _leadership.status() if _leadership else None
     result["delivery"] = {"available": False}
     result["recent_monitor_check"] = None
     result["database_read_healthy"] = False
@@ -1261,16 +1298,13 @@ def audit_trail(limit: int = 50):
 async def chat(req: ChatRequest):
     """Start or continue a conversation. Returns session_id for SSE streaming."""
     session = _recover_session(req.session_id) if req.session_id else None
-    if session is None:
+    new_session = session is None
+    if new_session:
         session_id = str(uuid.uuid4())
-        session = _track(Session(id=session_id, thread_id=session_id, source="api"))
-
-    if session.status == SessionStatus.RUNNING:
-        raise HTTPException(409, "Session is already running")
-
-    session.status = SessionStatus.RUNNING
-    _save(session)
-    session.terminal_event = None
+        session = Session(id=session_id, thread_id=session_id, source="api")
+    if not _claim_session(session, (SessionStatus.IDLE, SessionStatus.DONE,
+                                    SessionStatus.ERROR), new=new_session):
+        raise HTTPException(409, "Session is busy or waiting for approval")
     loop = asyncio.get_event_loop()
     loop.run_in_executor(
         _executor,
@@ -1294,11 +1328,15 @@ async def stream_events(session_id: str):
         try:
             while True:
                 try:
-                    event = await asyncio.wait_for(queue.get(), timeout=60.0)
+                    event = await asyncio.wait_for(queue.get(), timeout=2.0)
                     yield json.dumps(event)
                     if event["type"] in ("done", "error", "interrupt"):
                         break
                 except asyncio.TimeoutError:
+                    current = await asyncio.to_thread(_recover_session, session_id)
+                    if current and (outcome := current.outcome()):
+                        yield json.dumps(outcome)
+                        break
                     yield json.dumps({"type": "heartbeat"})
         finally:
             session.subscribers.discard(queue)
@@ -1324,6 +1362,8 @@ async def approve(req: ApproveRequest):
     session = _get_session(req.session_id)
     if session.status != SessionStatus.INTERRUPTED:
         raise HTTPException(409, f"Session not interrupted (status={session.status})")
+    if not _claim_session(session, (SessionStatus.INTERRUPTED,)):
+        raise HTTPException(409, "This request is already being handled")
     if _notifier and session.slack_message_ts:
         _notifier.mark_hitl_processing(session.slack_message_ts, "api-user", "Approval")
     # NOTE: this endpoint is unauthenticated, so the audit trail can only record
@@ -1341,6 +1381,8 @@ async def reject(req: RejectRequest):
     session = _get_session(req.session_id)
     if session.status != SessionStatus.INTERRUPTED:
         raise HTTPException(409, f"Session not interrupted (status={session.status})")
+    if not _claim_session(session, (SessionStatus.INTERRUPTED,)):
+        raise HTTPException(409, "This request is already being handled")
     if _notifier and session.slack_message_ts:
         _notifier.mark_hitl_processing(session.slack_message_ts, "api-user", "Rejection")
     _audit(session, "reject", actor="api-user", result=req.reason)
@@ -1361,6 +1403,8 @@ async def edit(req: EditRequest):
     action_name = session.pending_actions[0].get("name")
     if not action_name:
         raise HTTPException(409, "Pending action has no tool name. Reject it and start a new request.")
+    if not _claim_session(session, (SessionStatus.INTERRUPTED,)):
+        raise HTTPException(409, "This request is already being handled")
     # An edit is an approval with modified arguments — record what was actually
     # authorised, not just that something was.
     _audit(session, "edit", actor="api-user", result=json.dumps(req.args)[:2000])

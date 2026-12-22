@@ -85,8 +85,8 @@ def test_session_round_trips_including_jsonb(db):
 
 
 def test_saving_the_same_session_updates_in_place(db):
-    db.save_session(SESSION)
-    db.save_session({**SESSION, "status": "done", "last_response": "scaled"})
+    version = db.save_session(SESSION)
+    db.save_session({**SESSION, "updated_at": version, "status": "done", "last_response": "scaled"})
     got = db.load_session(SESSION["id"])
     assert got["status"] == "done"
     assert got["last_response"] == "scaled"
