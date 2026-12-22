@@ -87,3 +87,12 @@ def test_authority_and_unconfigured_custom_resource_mutations_are_denied():
 
 def test_default_chart_does_not_enable_writer():
     assert "sre-agent-writer" not in render()
+
+
+def test_rollout_inventories_are_list_only():
+    for rules in reader_rules():
+        for group, resource in [("longhorn.io", "volumes"), ("longhorn.io", "engines"),
+                                ("storage.k8s.io", "csinodes")]:
+            assert allowed(rules, group, resource, "list")
+            for verb in ("get", "watch", "patch", "update", "delete", "create"):
+                assert not allowed(rules, group, resource, verb)

@@ -1036,11 +1036,12 @@ async def lifespan(app: FastAPI):
     from scheduler import MonitoringScheduler
     from config import CRASH_WATCH_ENABLED
     from crash_watcher import CrashWatcher
+    from rollout_signals import RolloutSignals
     from worker_leadership import WorkerLeadership
     interval = int(os.getenv("MONITOR_INTERVAL_MINUTES", "30"))
     _scheduler = MonitoringScheduler(_agent, _notifier, interval_minutes=interval,
                                      db=_db, delivery=_delivery, database_url=DATABASE_URL if _db.available else "")
-    _crash_watcher = CrashWatcher(_db, _notifier, _delivery)
+    _crash_watcher = CrashWatcher(_db, _notifier, _delivery, rollout_signals=RolloutSignals())
     if _delivery is not None:
         await _delivery.start()
     if MONITORING_ENABLED:

@@ -113,7 +113,8 @@ def test_startup_injects_history_tools_and_manages_delivery(api_state, monkeypat
     monkeypatch.setattr(notification_delivery, "NotificationDelivery", Delivery)
     watchers = []
     class Watcher:
-        def __init__(self, passed_db, passed_notifier, passed_delivery):
+        def __init__(self, passed_db, passed_notifier, passed_delivery, *, rollout_signals):
+            assert callable(rollout_signals.inspect)
             assert passed_db is db and passed_notifier is notifier
             assert passed_delivery is (deliveries[0] if durable else None)
             self.started = self.stopped = False
