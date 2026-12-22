@@ -21,11 +21,18 @@ _CONTAINER = re.compile(r"(?:initContainers|containers)\{([^}]+)\}")
 _BACKOFF_CONTAINER = re.compile(r"restarting failed container ([a-zA-Z0-9_.-]+)")
 
 
-def _recent(stamp, now):
-    return stamp is not None and timedelta(0) <= now - stamp <= timedelta(minutes=5)
+_WATCH_SECONDS = 20
+_IDLE_REFRESH_SECONDS = 120
 
 
-def pod_crashes(pod, now):
+def _recent(stamp, now, since=None):
+    cutoff = now - timedelta(minutes=5)
+    if since is not None:
+        cutoff = min(cutoff, since)
+    return stamp is not None and cutoff <= stamp <= now
+
+
+def pod_crashes(pod, now, since=None):
     """Current failures include init containers, with no startup grace period."""
     if pod.metadata.deletion_timestamp or pod.status.phase == "Succeeded":
         return []
@@ -39,9 +46,9 @@ def pod_crashes(pod, now):
         if waiting and waiting.reason == "CrashLoopBackOff":
             reason = "CrashLoopBackOff"
         elif term and (term.reason in _CRASH_REASONS or (term.exit_code or 0) != 0):
-            if _recent(term.finished_at, now):
+            if _recent(term.finished_at, now, since):
                 reason = term.reason or "Error"
-        elif not cs.ready and last and _recent(last.finished_at, now):
+        elif not cs.ready and last and _recent(last.finished_at, now, since):
             if last.reason in _CRASH_REASONS or (last.exit_code or 0) != 0:
                 reason = last.reason or "Error"
         if reason:
@@ -311,6 +318,68 @@ def collect_crash_evidence(client_factory, *, uid, namespace, pod_name, containe
     return result
 
 
+def _resource_version(obj):
+    # The Python SDK returns raw dictionaries for bookmarks and models for data.
+    version = (obj.get("metadata", {}).get("resourceVersion") if isinstance(obj, dict)
+               else obj.metadata.resource_version)
+    if not version:
+        raise ValueError("Missing watch resource version")
+    return version
+
+
+class _WatchState:
+    """One writer per stream. Status reads never wait for alert delivery."""
+
+    def __init__(self, kind):
+        self.kind = kind
+        self.disconnects = dict.fromkeys(("expired", "api", "transport", "handler", "other"), 0)
+        self.recoveries = self.relists = self.expired_gaps = 0
+        self.down_since = self.last_recovery_seconds = self.last_reason = None
+        self.delay = 1
+
+    def status(self):
+        start = self.down_since
+        return {"disconnects": self.disconnects.copy(), "last_reason": self.last_reason,
+                "recoveries": self.recoveries, "relists": self.relists,
+                "expired_gaps": self.expired_gaps, "last_recovery_seconds": self.last_recovery_seconds,
+                "disconnected_seconds": 0.0 if start is None else time.monotonic() - start}
+
+    def failed(self, error, *, handling):
+        status = error.status if isinstance(error, ApiException) else None
+        if handling:
+            reason = "handler"
+        elif status == 410:
+            reason = "expired"
+            self.expired_gaps += 1
+        elif isinstance(error, (OSError, HTTPError)) or status == 0:
+            reason = "transport"
+        elif isinstance(error, ApiException):
+            reason = "api"
+        else:
+            reason = "other"
+        immediate = reason == "expired" and (self.down_since is None or self.last_reason != "expired")
+        if self.down_since is None:
+            self.down_since = time.monotonic()
+        self.last_reason = reason
+        self.disconnects[reason] += 1
+        wait = 0 if immediate else self.delay
+        if wait:
+            self.delay = min(wait * 2, 30)
+        log.warning("%s watch disconnected (reason=%s, status=%s, error=%s, retry_seconds=%s)",
+                    self.kind, reason, status if isinstance(status, int) else None,
+                    safe_error_type(error), wait)
+        return wait
+
+    def healthy(self):
+        self.delay = 1
+        if self.down_since is not None:
+            self.last_recovery_seconds = time.monotonic() - self.down_since
+            self.down_since = None
+            self.recoveries += 1
+            log.info("%s watch recovered (reason=%s, seconds=%.3f)",
+                     self.kind, self.last_reason, self.last_recovery_seconds)
+
+
 class CrashWatcher:
     def __init__(self, db, notifier, delivery=None, *, client_factory=core_v1,
                  watch_factory=watch.Watch, clock=None, evidence_collector=None, rollout_signals=None):
@@ -329,11 +398,13 @@ class CrashWatcher:
             lambda **kwargs: collect_crash_evidence(
                 evidence_core_v1 if self.client_factory is core_v1 else self.client_factory, **kwargs))
         self._connected = {"pods": False, "events": False}
+        self._watches = {kind: _WatchState(kind) for kind in self._connected}
 
     def status(self):
         return {"running": any(t.is_alive() for t in self._threads) and not self._stop.is_set(),
                 "pods_connected": self._connected["pods"],
                 "events_connected": self._connected["events"],
+                "watches": {kind: state.status() for kind, state in self._watches.items()},
                 "durable": self.db.available}
 
     def _alert(self, uid, namespace, pod_name, container, reason, restarts=None,
@@ -449,17 +520,14 @@ class CrashWatcher:
             except Exception as error:
                 log.warning("Crash delivery deferred (%s)", safe_error_type(error))
 
-    def handle_pod(self, pod):
-        for container, reason, restarts in pod_crashes(pod, self.clock()):
+    def handle_pod(self, pod, *, since=None):
+        for container, reason, restarts in pod_crashes(pod, self.clock(), since):
             self._alert(pod.metadata.uid, pod.metadata.namespace, pod.metadata.name,
                         container, reason, restarts, observed_pod=pod)
 
-    def handle_event(self, event):
+    def handle_event(self, event, *, since=None):
         ref = event.involved_object
-        stamps = [event.last_timestamp, event.event_time, event.first_timestamp,
-                  event.series.last_observed_time if event.series else None]
-        stamp = max((stamp for stamp in stamps if stamp is not None), default=None)
-        if ref.kind != "Pod" or event.type != "Warning" or not _recent(stamp, self.clock()):
+        if ref.kind != "Pod" or event.type != "Warning" or not _recent(_event_stamp(event), self.clock(), since):
             return
         # Generic BackOff also covers image pulls. Only failed-container restart
         # events trigger alerts; context is bounded and redacted by the collector.
@@ -475,8 +543,34 @@ class CrashWatcher:
         method = None
         handle = self.handle_pod if kind == "pods" else self.handle_event
         kwargs = {} if kind == "pods" else {"field_selector": "type=Warning"}
+        state = self._watches[kind]
         version = None
-        delay = 1
+        checkpoint = None
+        # Keep the coverage window open across retries, even for a long outage.
+        since = self.clock() - timedelta(minutes=5)
+
+        def deliver(obj):
+            # Keep the observed object until accepted. A retry via LIST alone
+            # could lose a transient failure if its source was already deleted.
+            while not self._stop.is_set():
+                try:
+                    handle(obj, since=since)
+                    return True
+                except Exception as error:
+                    self._connected[kind] = False
+                    self._stop.wait(state.failed(error, handling=True))
+            return False
+
+        def snapshot():
+            page = method(_request_timeout=(5, 10), **kwargs)
+            for obj in page.items:
+                if not deliver(obj):
+                    return None
+            cursor = _resource_version(page)
+            if checkpoint is not None:
+                state.relists += 1
+            return cursor
+
         try:
             while not self._stop.is_set():
                 stream = None
@@ -485,36 +579,53 @@ class CrashWatcher:
                         client = self.client_factory()
                         method = (client.list_pod_for_all_namespaces if kind == "pods"
                                   else client.list_event_for_all_namespaces)
+                    candidate = None
                     if version is None:
-                        page = method(_request_timeout=(5, 10), **kwargs)
-                        for obj in page.items:
-                            if self._stop.is_set():
-                                return
-                            handle(obj)
-                        version = page.metadata.resource_version
+                        version = snapshot()
+                        checkpoint = time.monotonic()
+                    elif state.down_since is None and time.monotonic() - checkpoint >= _IDLE_REFRESH_SECONDS:
+                        # Bookmarks are optional. Process the snapshot but replay
+                        # from the old cursor to catch changes already deleted.
+                        candidate = snapshot()
+                        checkpoint = time.monotonic()
+                    if self._stop.is_set():
+                        return
+
                     stream = self.watch_factory()
-                    self._connected[kind] = True
+                    started = time.monotonic()
+                    window_start = self.clock()
+                    self._connected[kind] = state.down_since is None
                     for change in stream.stream(method, resource_version=version,
-                                                timeout_seconds=20, _request_timeout=(5, 25), **kwargs):
+                                                allow_watch_bookmarks=True, timeout_seconds=_WATCH_SECONDS,
+                                                _request_timeout=(5, 25), **kwargs):
                         if self._stop.is_set():
                             return
                         obj = change["object"]
                         if change["type"] == "ERROR":
-                            raise ApiException(status=int(getattr(obj, "code", 0) or 0))
-                        if change["type"] != "BOOKMARK" and change["type"] != "DELETED":
-                            handle(obj)
-                        version = obj.metadata.resource_version
-                        delay = 1
+                            code = obj.get("code") if isinstance(obj, dict) else getattr(obj, "code", 0)
+                            raise ApiException(status=int(code or 0))
+                        if change["type"] not in ("BOOKMARK", "DELETED") and not deliver(obj):
+                            return
+                        version = _resource_version(obj)
+                        checkpoint = time.monotonic()
+                        candidate = None
+                        state.healthy()
+                        self._connected[kind] = True
                     self._connected[kind] = False
-                    # Guard against servers closing watches immediately.
+                    # A short EOF cannot prove that the replay caught up.
+                    if time.monotonic() - started >= _WATCH_SECONDS:
+                        if candidate is not None:
+                            version = candidate
+                        state.healthy()
+                        since = window_start
                     self._stop.wait(0.2)
                 except Exception as error:
                     self._connected[kind] = False
-                    if isinstance(error, ApiException) and error.status == 410:
+                    delay = state.failed(error, handling=False)
+                    if state.last_reason == "expired":
                         version = None
-                    log.warning("%s watch disconnected (%s); retrying", kind, safe_error_type(error))
-                    self._stop.wait(delay)
-                    delay = min(delay * 2, 30)
+                    if delay:
+                        self._stop.wait(delay)
                 finally:
                     if stream is not None:
                         stream.stop()

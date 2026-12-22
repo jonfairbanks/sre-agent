@@ -469,9 +469,23 @@ the summary. Recovery posts in the thread after a minute of
 consecutive healthy checks without a new grouped crash. A stale check cannot
 close the incident. Parent edits retry independently of replies.
 
-Watches resume from their resource version after disconnects and relist when
-Kubernetes expires that version. Startup lists catch current failures and restart
-events from the last five minutes, including events for pods already deleted.
+#### Watch Recovery
+
+Startup lists catch current failures and restart events from the last five
+minutes, including events for pods already deleted. Each watch resumes from
+the last resource version it processed. A failed handler retries the same
+object before the cursor advances. After two minutes without changes or a
+bookmark, the watcher reads a fresh snapshot and replays from the old cursor.
+It uses the snapshot cursor only after a quiet watch completes. This lets it
+catch transient changes that disappeared before the snapshot.
+
+On HTTP 410 the watcher immediately relists and checks retained signals back
+to the start of the outage, even after five minutes. Kubernetes cannot replay
+deleted objects once their history expires. Each 410 increments
+`sre_agent_crash_watch_expired_gaps_total` to flag possible loss.
+`/metrics` also reports disconnect reasons, relists, recovery counts and time
+to confirmed recovery for each watch.
+
 `/health` exposes pod/event connection status under `crash_watcher`. Existing
 read RBAC already grants `list` and `watch` for pods and events. Set
 `CRASH_WATCH_ENABLED=false` to keep only scheduled checks, or

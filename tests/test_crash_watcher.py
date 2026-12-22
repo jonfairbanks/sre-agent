@@ -5,7 +5,7 @@ from types import SimpleNamespace as NS
 from unittest.mock import Mock
 
 import pytest
-from kubernetes import client as k
+from kubernetes import client as k, watch
 from kubernetes.client.exceptions import ApiException
 
 from crash_watcher import (CrashEvidence, CrashWatcher, collect_crash_evidence,
@@ -173,7 +173,7 @@ class StopFlag:
         return self.stopped
 
 
-def consume_fixture(scripts, pages=None, kind="pods"):
+def consume_fixture(scripts, pages=None, kind="pods", *, timer=None):
     listing = Mock(side_effect=pages or [NS(items=[], metadata=NS(resource_version="10"))])
     api_client = NS(close=Mock())
     client = NS(list_pod_for_all_namespaces=listing, list_event_for_all_namespaces=listing,
@@ -190,6 +190,9 @@ def consume_fixture(scripts, pages=None, kind="pods"):
         def iterate(method, **kwargs):
             calls.append(kwargs)
             for change in script:
+                if isinstance(change, int):
+                    timer.advance(change)
+                    continue
                 if isinstance(change, Exception):
                     raise change
                 yield change
@@ -214,6 +217,7 @@ def test_watch_timeout_reconnects_from_last_resource_version(kind):
     assert listing.call_count == 1
     assert [call["resource_version"] for call in calls] == ["10", "11"]
     assert calls[0]["timeout_seconds"] == 20
+    assert calls[0]["allow_watch_bookmarks"] is True
     if kind == "events":
         assert listing.call_args.kwargs["field_selector"] == "type=Warning"
         assert calls[0]["field_selector"] == "type=Warning"
@@ -234,13 +238,153 @@ def test_expired_cursor_relists_after_410(as_watch_error):
     assert [call["resource_version"] for call in calls] == ["10", "20"]
 
 
-def test_callback_failure_does_not_advance_cursor():
-    instance, listing, calls, _, _ = consume_fixture([[change("11")], [change("11")]])
-    instance.handle_pod = Mock(side_effect=[RuntimeError("database unavailable"), None])
+def test_callback_failure_retries_same_object_before_advancing_cursor():
+    instance, listing, calls, _, _ = consume_fixture([[change("11"), change("12")], []])
+    instance.handle_pod = Mock(side_effect=[RuntimeError("database unavailable"),
+                                            ApiException(status=410), None, None])
     instance._consume("pods")
     assert listing.call_count == 1
-    assert [call["resource_version"] for call in calls] == ["10", "10"]
-    assert instance.handle_pod.call_count == 2
+    assert [call["resource_version"] for call in calls] == ["10", "12"]
+    assert [c.args[0].metadata.resource_version for c in instance.handle_pod.call_args_list] == [
+        "11", "11", "11", "12"]
+    state = instance.status()["watches"]["pods"]
+    assert state["disconnects"]["handler"] == 2 and state["expired_gaps"] == 0
+    assert instance._stop.waits[:2] == [1, 2]
+
+
+@pytest.fixture
+def timer(monkeypatch):
+    timer = NS(seconds=0)
+
+    def advance(seconds):
+        timer.seconds += seconds
+
+    timer.advance = advance
+    timer.monotonic = lambda: timer.seconds
+    monkeypatch.setattr("crash_watcher.time", timer)
+    return timer
+
+
+def page(version, *items):
+    return NS(items=items, metadata=NS(resource_version=version))
+
+
+def test_sdk_bookmark_resumes_without_handling_as_a_warning():
+    bookmark = watch.Watch().unmarshal_event(
+        '{"type":"BOOKMARK","object":{"metadata":{"resourceVersion":"rv-b"}}}', "CoreV1Event")
+    instance, listing, calls, _, _ = consume_fixture([[bookmark, OSError()], []])
+    instance.handle_event = Mock()
+    instance._consume("events")
+    assert [c["resource_version"] for c in calls] == ["10", "rv-b"]
+    assert listing.call_count == 1
+    instance.handle_event.assert_not_called()
+
+
+def test_quiet_watch_refresh_overlaps_snapshot_and_resets_backoff(timer):
+    instance, listing, calls, _, _ = consume_fixture(
+        [[OSError()], [OSError()], [20], [OSError()], [100], [20], []],
+        [page("10"), page("rv-quiet", event())], timer=timer)
+    instance._consume("events")
+    assert [c["resource_version"] for c in calls] == ["10"] * 6 + ["rv-quiet"]
+    assert [w for w in instance._stop.waits if w >= 1] == [1, 2, 1]
+    assert all(c.kwargs["field_selector"] == "type=Warning" for c in listing.call_args_list)
+    instance.notifier.send_alert.assert_called_once()
+    state = instance.status()["watches"]["events"]
+    assert state["recoveries"] == 2 and state["relists"] == 1
+    assert state["expired_gaps"] == 0 and state["disconnected_seconds"] == 0
+
+
+def test_early_eof_does_not_commit_snapshot_cursor(timer):
+    instance, _, calls, _, _ = consume_fixture(
+        [[120], [19], [{"type": "ADDED", "object": event()}]],
+        [page("10"), page("20")], timer=timer)
+    instance._consume("events")
+    assert [c["resource_version"] for c in calls] == ["10", "10", "10"]
+    instance.notifier.send_alert.assert_called_once()
+
+
+def test_snapshot_and_replay_cover_different_crashes_without_duplicates(timer):
+    # A transient crash can disappear before the list. A retained crash can
+    # appear both in that list and again on the overlapping watch.
+    transient = event(uid="gone")
+    retained = event(uid="retained")
+    retained.metadata.resource_version = "15"
+    instance, _, calls, _, _ = consume_fixture(
+        [[120], [{"type": "ADDED", "object": transient}, change("13", "DELETED"),
+                 {"type": "ADDED", "object": retained}, 20], []],
+        [page("10"), page("20", retained)], timer=timer)
+    instance._consume("events")
+    assert [c["resource_version"] for c in calls] == ["10", "10", "15"]
+    assert set(instance._seen) == {"gone/app", "retained/app"}
+    assert instance.notifier.send_alert.call_count == 2
+
+
+def test_failed_idle_snapshot_falls_back_to_watch_from_prior_cursor(timer):
+    instance, listing, calls, _, _ = consume_fixture(
+        [[120], [{"type": "ADDED", "object": event()}], []],
+        [page("10"), OSError()], timer=timer)
+    instance._consume("events")
+    assert listing.call_count == 2
+    assert [c["resource_version"] for c in calls] == ["10", "10", "12"]
+    instance.notifier.send_alert.assert_called_once()
+
+
+def test_quiet_refresh_never_skips_transient_event_across_transport_failure(timer):
+    added = {"type": "ADDED", "object": event()}
+    instance, _, calls, _, _ = consume_fixture(
+        [[120], [OSError()], [1], [added, change("13", "DELETED"), 20], [added]],
+        [page("10"), page("20")], timer=timer)
+    instance._consume("events")
+    assert [c["resource_version"] for c in calls] == ["10", "10", "10", "10", "13"]
+    instance.notifier.send_alert.assert_called_once()
+    assert instance.status()["watches"]["events"]["relists"] == 1
+
+
+@pytest.mark.parametrize("kind", ["pods", "events"])
+def test_expiration_recovers_retained_crash_after_long_outage(kind, timer, caplog):
+    def signal(uid, age):
+        if kind == "pods":
+            return pod(uid=uid, main=[container(reason="Error", age_seconds=age)])
+        return event(uid=uid, age_seconds=age)
+
+    retained = signal("during-outage", -60)
+    live = signal("after-snapshot", -605)
+    live.metadata.resource_version = "rv-live"
+    expired = {"type": "ERROR", "object": {"code": 410}}
+    instance, listing, calls, _, _ = consume_fixture(
+        [[expired], [5, {"type": "ADDED", "object": live}], []],
+        [page("10"), ApiException(status=503, reason="private-body"),
+         page("rv-list", signal("pre-start", 301), retained)], timer=timer)
+    instance.clock = lambda: NOW + timedelta(seconds=timer.seconds)
+    waits = instance._stop.waits
+
+    def wait(seconds):
+        if seconds >= 1:
+            assert listing.call_count == 2  # The first 410 relists immediately.
+            timer.advance(600)
+        waits.append(seconds)
+
+    instance._stop.wait = wait
+    instance._consume(kind)
+    assert [c["resource_version"] for c in calls] == ["10", "rv-list", "rv-live"]
+    assert waits[0] == 1
+    assert set(instance._seen) == {"during-outage/app", "after-snapshot/app"}
+    state = instance.status()["watches"][kind]
+    assert state["expired_gaps"] == state["relists"] == state["recoveries"] == 1
+    assert state["last_recovery_seconds"] == 605
+    assert state["disconnects"]["api"] == 1
+    assert "private-body" not in caplog.text and "status=410" in caplog.text
+
+
+def test_repeated_immediate_expiry_is_bounded_and_short_eof_is_not_recovery(timer):
+    expired = ApiException(status=410)
+    instance, _, calls, _, _ = consume_fixture(
+        [[expired], [expired], [1], [expired], [20], [expired], []],
+        [page(str(i)) for i in range(1, 6)], timer=timer)
+    instance._consume("events")
+    assert [c["resource_version"] for c in calls] == ["1", "2", "3", "3", "4", "4", "5"]
+    assert [w for w in instance._stop.waits if w >= 1] == [1, 2]
+    assert instance.status()["watches"]["events"]["recoveries"] == 1
 
 
 def test_deleted_updates_advance_cursor_without_alerting():
