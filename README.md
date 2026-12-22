@@ -50,7 +50,7 @@ The main agent only has read tools. All writes are delegated to `change-executor
 
 ### Prerequisites
 
-- Python 3.12+
+- Python 3.14.11 or later in the 3.14 series
 - `kubectl` configured and pointing at your cluster (for local dev)
 - Anthropic or OpenAI API key
 - LangSmith API key (for tracing)
