@@ -219,7 +219,9 @@ def test_concurrent_rollout_has_one_root_survives_restart_and_fences_stale_claim
     assert db.claim_pending_notifications(now) == []
     assert db.bind_incident_thread(incident["id"], "C", "1.2", root["id"], attempts=1)
     assert restarted.incident_thread(incident["id"]) == ("C", "1.2")
-    members = restarted.claim_pending_notifications(now)
+    claims = restarted.claim_pending_notifications(now + timedelta(seconds=1))
+    members = [r for r in claims if r["payload"]["type"] == "crash_alert"]
+    assert len(claims) == 8
     assert len(members) == 7
     assert all(r["payload"]["incident_role"] == "member" for r in members)
 
@@ -280,10 +282,14 @@ def test_full_incident_delivers_every_crash_plus_escalation_and_one_recovery(db)
     assert db.enqueue_crash_alert("unrelated/app", dict(PAYLOAD, message="unrelated"))
     now = datetime.now(timezone.utc)
     client = Mock(enabled=True, _channel_id="CALERTS")
-    client.send_alert.side_effect = [f"{i}.2" for i in range(1, 10)]
+    client.send_alert.side_effect = [f"{i}.2" for i in range(1, 8)] + ["1.2", "8.2", "9.2", "1.2"]
+    now += timedelta(seconds=1)
     delivery = NotificationDelivery(db, client, clock=lambda: now)
-    assert delivery.drain_once() == 7
-    calls = client.send_alert.call_args_list
+    assert delivery.drain_once() == 8
+    calls = client.send_alert.call_args_list[:7]
+    edit = client.send_alert.call_args_list[7].kwargs
+    assert edit["message_ts"] == "1.2"
+    assert "Crash reports: 6" in edit["message"]
     assert {c.args[2] for c in calls} == {"unrelated"} | {f"evidence {i}" for i in range(6)}
     assert [c.kwargs.get("thread_ts") for c in calls].count("1.2") == 5
     assert "thread_ts" not in calls[0].kwargs and "thread_ts" not in calls[-1].kwargs
@@ -291,8 +297,191 @@ def test_full_incident_delivers_every_crash_plus_escalation_and_one_recovery(db)
         now += timedelta(seconds=15)
         row, = db.open_rollout_incidents()
         db.observe_rollout(row, "critical" if seconds == 0 else "healthy", "Unavailable", now)
-    assert delivery.drain_once() == 2
-    assert [c.args[0] for c in calls[-2:]] == ["critical", "ok"]
-    assert all("thread_ts" not in c.kwargs for c in calls[-2:])
+    assert delivery.drain_once() == 3
+    escalation, recovery, edit = client.send_alert.call_args_list[-3:]
+    assert escalation.args[0] == "critical" and recovery.args[0] == "ok"
+    assert escalation.kwargs["thread_ts"] == recovery.kwargs["thread_ts"] == "1.2"
+    assert escalation.kwargs["reply_broadcast"] and "reply_broadcast" not in recovery.kwargs
+    assert edit.kwargs["message_ts"] == "1.2" and edit.kwargs["severity"] == "ok"
+    assert "evidence 0" in edit.kwargs["message"]
     assert not db.open_rollout_incidents()
     assert delivery.drain_once() == 0
+
+
+def test_five_minute_broadcast_and_parent_status_with_evidence_retries(db, monkeypatch):
+    payload = dict(rollout_payload(), crash_evidence={"capture_count": 0})
+    assert db.enqueue_crash_alert("first", payload)
+    now = datetime.now(timezone.utc) + timedelta(seconds=1)
+    client = SlackNotifier("", "#alerts")
+    client._client = Mock()
+    post, edit = client._client.chat_postMessage, client._client.chat_update
+    post.side_effect = [{"channel": "C1", "ts": f"{i}.0"} for i in range(1, 5)]
+    edit.return_value = {"channel": "C1", "ts": "1.0"}
+    delivery = NotificationDelivery(db, client, clock=lambda: now)
+    assert delivery.drain_once() == 1
+    reason = "manager (Controller availability below desired count)"
+
+    def observe(seconds, state, detail):
+        nonlocal now
+        now = start + timedelta(seconds=seconds)
+        incident, = db.open_rollout_incidents()
+        db.observe_rollout(incident, state, detail, now)
+        delivery.drain_once()
+
+    def latest():
+        update = edit.call_args.kwargs
+        assert update["channel"] == "C1" and update["ts"] == "1.0"
+        return str(update["blocks"])
+
+    start = db.open_rollout_incidents()[0]["created_at"]
+    observe(0, "critical", reason)
+    assert "Rollout Needs Attention" in latest() and PAYLOAD["message"] in latest()
+    assert post.call_args.kwargs["thread_ts"] == "1.0"
+    assert "reply_broadcast" not in post.call_args.kwargs
+    monkeypatch.setattr("notification_delivery.enrich_crash_payload",
+                        lambda data: (dict(data, message="Recovered evidence"), False))
+    observe(299, "critical", reason)
+    assert "Recovered evidence" in latest()
+    assert post.call_count == 2
+    observe(300, "critical", reason)
+    assert post.call_count == 3
+    assert post.call_args.kwargs["reply_broadcast"] is True
+    assert "five minutes" in post.call_args.kwargs["text"]
+    assert "five minutes" in latest() and "Recovered evidence" in latest()
+    observe(315, "critical", reason)
+    assert post.call_count == 3
+    observe(330, "healthy", "")
+    assert "Confirming Recovery" in latest()
+    for seconds in range(345, 391, 15):
+        observe(seconds, "healthy", "")
+    assert "Rollout Recovered" in latest() and "Recovered evidence" in latest()
+    assert post.call_count == 4
+    assert "reply_broadcast" not in post.call_args.kwargs
+    assert [c.kwargs.get("thread_ts") for c in post.call_args_list] == [None, "1.0", "1.0", "1.0"]
+    assert db.delivery_status()["pending"] == 0
+
+
+def test_parent_edit_failure_does_not_resend_alert_or_regress_on_retry(db):
+    assert db.enqueue_crash_alert("first", rollout_payload())
+    now = datetime.now(timezone.utc) + timedelta(seconds=1)
+    client = Mock(enabled=True, _channel_id="C")
+    client.send_alert.side_effect = ["1.0", "2.0", SlackDeliveryError("RateLimited", 120), "3.0", "1.0"]
+    delivery = NotificationDelivery(db, client, clock=lambda: now)
+    assert delivery.drain_once() == 1
+    row, = db.open_rollout_incidents()
+    db.observe_rollout(row, "critical", "Storage volume degraded", now)
+    assert delivery.drain_once() == 1
+    assert client.send_alert.call_args_list[1].kwargs["reply_broadcast"]
+    assert db.delivery_status()["pending"] == 1
+    for _ in range(5):
+        now += timedelta(seconds=15)
+        row, = db.open_rollout_incidents()
+        db.observe_rollout(row, "healthy", "", now)
+    restarted = NotificationDelivery(PostgresDatabase(db._pool), client, clock=lambda: now)
+    assert restarted.drain_once() == 1
+    assert client.send_alert.call_args.args[0] == "ok"
+    now += timedelta(seconds=46)
+    assert restarted.drain_once() == 1
+    assert client.send_alert.call_args.kwargs["message_ts"] == "1.0"
+    assert client.send_alert.call_args.kwargs["severity"] == "ok"
+    assert client.send_alert.call_count == 5
+    assert db.delivery_status()["pending"] == 0
+
+
+def test_parent_change_during_edit_is_not_lost_or_reposted(db):
+    assert db.enqueue_crash_alert("first", rollout_payload())
+    now = datetime.now(timezone.utc) + timedelta(seconds=1)
+    client = Mock(enabled=True, _channel_id="C")
+    client.send_alert.return_value = "1.0"
+    delivery = NotificationDelivery(db, client, clock=lambda: now)
+    assert delivery.drain_once() == 1
+    row, = db.open_rollout_incidents()
+    db.observe_rollout(row, "healthy", "", now)
+    edit, = db.claim_pending_notifications(now)
+    assert edit["payload"]["type"] == "rollout_status"
+    assert db.enqueue_crash_alert("second", rollout_payload())
+    assert db.mark_notification_delivered(edit["id"], "1.0", now, attempts=edit["attempts"])
+    assert delivery.drain_once() == 2
+    assert "Crash reports: 2" in client.send_alert.call_args.kwargs["message"]
+    assert client.send_alert.call_args.kwargs["severity"] == "critical"
+    assert not db.mark_notification_delivered(edit["id"], "1.0", now, attempts=edit["attempts"])
+    assert db.delivery_status()["pending"] == 0
+
+
+def test_late_evidence_cannot_overwrite_recovery(db, monkeypatch):
+    payload = dict(rollout_payload(), crash_evidence={"capture_count": 4})
+    assert db.enqueue_crash_alert("first", payload)
+    now = datetime.now(timezone.utc) + timedelta(seconds=1)
+    client = Mock(enabled=True, _channel_id="C")
+    client.send_alert.return_value = "1.0"
+    delivery = NotificationDelivery(db, client, clock=lambda: now)
+    assert delivery.drain_once() == 1
+    for _ in range(5):
+        now += timedelta(seconds=15)
+        row, = db.open_rollout_incidents()
+        db.observe_rollout(row, "healthy", "", now)
+    assert delivery.drain_once() == 2
+    assert client.send_alert.call_args.kwargs["severity"] == "ok"
+    monkeypatch.setattr("notification_delivery.enrich_crash_payload",
+                        lambda data: (dict(data, message="Late crash log"), False))
+    now += timedelta(minutes=5)
+    assert delivery.drain_once() == 2
+    update = client.send_alert.call_args.kwargs
+    assert update["message_ts"] == "1.0" and update["message_channel"] == "C"
+    assert update["severity"] == "ok" and "Late crash log" in update["message"]
+    assert client.send_alert.call_count == 4
+
+
+def test_deleted_parent_escalates_standalone_without_retrying_edits(db):
+    assert db.enqueue_crash_alert("first", rollout_payload())
+    now = datetime.now(timezone.utc) + timedelta(seconds=1)
+    client = Mock(enabled=True, _channel_id="C")
+    client.send_alert.side_effect = ["1.0", SlackDeliveryError("MissingSlackThread"),
+                                     "2.0", SlackDeliveryError("MissingSlackMessage")]
+    delivery = NotificationDelivery(db, client, clock=lambda: now)
+    assert delivery.drain_once() == 1
+    row, = db.open_rollout_incidents()
+    assert db.observe_rollout(row, "unknown", "Unable to read health", now)
+    assert delivery.drain_once() == 2
+    _, broadcast, fallback, edit = client.send_alert.call_args_list
+    assert broadcast.kwargs["reply_broadcast"] is True
+    assert "thread_ts" not in fallback.kwargs and "reply_broadcast" not in fallback.kwargs
+    assert edit.kwargs["message_ts"] == "1.0"
+    assert db.delivery_status()["pending"] == 0
+
+
+def test_expired_lease_cannot_race_an_inflight_parent_edit(db):
+    assert db.enqueue_crash_alert("first", rollout_payload())
+    now = datetime.now(timezone.utc) + timedelta(seconds=1)
+    client = Mock(enabled=True, _channel_id="C")
+    client.send_alert.return_value = "1.0"
+    delivery = NotificationDelivery(db, client, clock=lambda: now)
+    assert delivery.drain_once() == 1
+    row, = db.open_rollout_incidents()
+    db.observe_rollout(row, "healthy", "", now)
+    edit, = db.claim_pending_notifications(now)
+    with db.rollout_parent(row["id"]):
+        now += timedelta(seconds=121)
+        # Reclaim the expired lease while the original worker is still in Slack.
+        assert delivery.drain_once() == 0
+        assert client.send_alert.call_count == 1
+        assert not db.mark_notification_delivered(edit["id"], "1.0", now, attempts=1)
+    now += timedelta(seconds=31)
+    assert delivery.drain_once() == 1
+    assert client.send_alert.call_args.kwargs["message_ts"] == "1.0"
+
+
+def test_open_incident_keeps_root_evidence_past_retention(db):
+    assert db.enqueue_crash_alert("first", rollout_payload())
+    now = datetime.now(timezone.utc) + timedelta(seconds=1)
+    client = Mock(enabled=True, _channel_id="C")
+    client.send_alert.return_value = "1.0"
+    delivery = NotificationDelivery(db, client, clock=lambda: now)
+    assert delivery.drain_once() == 1
+    now += timedelta(days=31)
+    with db._pool.connection() as conn:
+        db._prune_crash_alerts_on_connection(conn, now)
+    row, = db.open_rollout_incidents()
+    assert db.observe_rollout(row, "critical", "Replica loss", now)
+    assert delivery.drain_once() == 2
+    assert PAYLOAD["message"] in client.send_alert.call_args.kwargs["message"]

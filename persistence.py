@@ -261,6 +261,9 @@ class NullDatabase:
     def observe_rollout(self, row, state, reason, now):
         return False
 
+    def rollout_parent(self, incident_id):
+        return nullcontext(None)
+
     def incident_thread(self, incident_id):
         return None
 
@@ -757,7 +760,6 @@ class PostgresDatabase:
             cutoff = now - timedelta(days=30)
             conn.execute('DELETE FROM finding_observations WHERE observed_at < %s', (cutoff,))
             conn.execute('DELETE FROM monitor_checks WHERE observed_at < %s', (cutoff,))
-            conn.execute("DELETE FROM notification_outbox WHERE status='delivered' AND delivered_at < %s", (cutoff,))
             self._prune_crash_alerts_on_connection(conn, now)
             # Keep report references for pending alerts, even after history retention.
             conn.execute('''DELETE FROM monitor_reports r WHERE created_at < %s
@@ -790,7 +792,15 @@ class PostgresDatabase:
     @staticmethod
     def _prune_crash_alerts_on_connection(conn, now):
         cutoff = now - timedelta(days=30)
-        conn.execute("DELETE FROM notification_outbox WHERE status='delivered' AND delivered_at < %s", (cutoff,))
+        # Keep evidence for open incidents and any outstanding parent edit.
+        conn.execute(
+            """DELETE FROM notification_outbox o WHERE status='delivered' AND delivered_at < %s
+               AND (payload->>'incident_role' IS DISTINCT FROM 'root' OR NOT EXISTS (
+                   SELECT 1 FROM rollout_incidents r WHERE r.id=o.payload->>'incident_id'
+                   AND (r.closed_at IS NULL OR r.closed_at >= %s OR EXISTS (
+                       SELECT 1 FROM notification_outbox e WHERE e.session_id='rollout-status-' || r.id
+                       AND e.status <> 'delivered'))))""", (cutoff, cutoff),
+        )
         # Pending deliveries keep their identity until delivered and retained.
         conn.execute(
             """DELETE FROM crash_alert_dedup d WHERE created_at < %s
@@ -804,8 +814,7 @@ class PostgresDatabase:
                                WHERE o.payload->>'incident_id'=r.id)""", (cutoff,),
         )
 
-    @staticmethod
-    def _join_rollout(conn, payload, now):
+    def _join_rollout(self, conn, payload, now):
         from psycopg.types.json import Jsonb
 
         ctx = payload["rollout"]
@@ -816,9 +825,11 @@ class PostgresDatabase:
                  crash_count=r.crash_count+1, healthy_since=NULL,
                  members=CASE WHEN r.members @> excluded.members THEN r.members
                               ELSE r.members || excluded.members END
-               RETURNING id,crash_count""",
+               RETURNING id,crash_count,root_ts""",
             (str(uuid.uuid4()), ctx["key"], Jsonb(ctx), ctx["member"], now),
         ).fetchone()
+        if row["root_ts"]:
+            self._queue_parent_edit(conn, row["id"], now)
         role = "root" if row["crash_count"] == 1 else "member"
         title = "Rollout Crash Detected" if role == "root" else "Related Rollout Crash"
         return {**payload, "incident_id": row["id"], "incident_role": role,
@@ -832,6 +843,47 @@ class PostgresDatabase:
                 (key,),
             ).fetchone()
         return row["rollout"] if row else None
+
+    @staticmethod
+    def _queue_parent_edit(conn, incident_id, now):
+        """Coalesce edits per incident, including changes during a Slack request."""
+        from psycopg.types.json import Jsonb
+
+        conn.execute(
+            """INSERT INTO notification_outbox AS o (id,session_id,payload,created_at,next_attempt_at)
+               VALUES (%s,%s,%s,%s,%s)
+               ON CONFLICT (session_id) DO UPDATE SET
+                   payload=CASE WHEN o.status='sending'
+                                THEN o.payload || '{"refresh_again":true}'::jsonb ELSE excluded.payload END,
+                   status=CASE WHEN o.status='sending' THEN 'sending' ELSE 'pending' END,
+                   next_attempt_at=CASE WHEN o.status='delivered' THEN excluded.next_attempt_at
+                                        ELSE o.next_attempt_at END,
+                   attempts=CASE WHEN o.status='delivered' THEN 0 ELSE o.attempts END,
+                   id=CASE WHEN o.status='delivered' THEN excluded.id ELSE o.id END,
+                   created_at=CASE WHEN o.status='delivered' THEN excluded.created_at ELSE o.created_at END,
+                   delivered_at=NULL
+               WHERE o.status <> 'pending'""",
+            (str(uuid.uuid4()), f"rollout-status-{incident_id}",
+             Jsonb({"type": "rollout_status", "incident_id": incident_id}), now, now),
+        )
+
+    @contextmanager
+    def rollout_parent(self, incident_id):
+        """Serialize Slack edits across workers without locking the incident or its alerts."""
+        with self._pool.connection() as conn, conn.transaction():
+            # An old worker could still be in chat.update when its lease expires.
+            locked = conn.execute(
+                "SELECT pg_try_advisory_xact_lock(hashtextextended(%s, 0)) AS acquired",
+                (f"rollout-status-{incident_id}",),
+            ).fetchone()
+            if not locked["acquired"]:
+                raise TimeoutError("Another worker is editing the rollout parent")
+            yield conn.execute(
+                """SELECT r.*, o.payload->>'message' AS evidence
+                   FROM rollout_incidents r JOIN notification_outbox o ON o.payload->>'incident_id'=r.id
+                   WHERE r.id=%s AND r.root_ts IS NOT NULL AND o.payload->>'incident_role'='root'""",
+                (incident_id,),
+            ).fetchone()
 
     def incident_thread(self, incident_id):
         with self._pool.connection() as conn:
@@ -848,11 +900,16 @@ class PostgresDatabase:
                    AND payload->>'incident_role'='root' AND payload->>'incident_id'=%s FOR UPDATE""",
                 (notification_id, attempts, incident_id),
             ).fetchone()
-            return bool(lease and conn.execute(
+            if not lease:
+                return False
+            bound = conn.execute(
                 """UPDATE rollout_incidents SET root_channel=%s,root_ts=%s
-                   WHERE id=%s AND root_ts IS NULL RETURNING id""",
+                   WHERE id=%s AND root_ts IS NULL RETURNING last_check,crash_count""",
                 (channel, ts, incident_id),
-            ).fetchone())
+            ).fetchone()
+            if bound and (bound["last_check"] or bound["crash_count"] > 1):
+                self._queue_parent_edit(conn, incident_id, datetime.now(timezone.utc))
+            return bool(bound)
 
     def open_rollout_incidents(self):
         with self._pool.connection() as conn:
@@ -869,17 +926,24 @@ class PostgresDatabase:
             updated = conn.execute(
                 """UPDATE rollout_incidents SET last_check=%s, healthy_since=%s, last_alert=%s, closed_at=%s
                    WHERE id=%s AND closed_at IS NULL AND crash_count=%s
-                   AND last_check IS NOT DISTINCT FROM %s RETURNING id""",
+                   AND last_check IS NOT DISTINCT FROM %s RETURNING id,root_ts""",
                 (now, since, alert, now if role == "recovery" else None,
                  row["id"], row["crash_count"], row["last_check"]),
             ).fetchone()
-            if not updated or not role:
+            if not updated:
                 return False
+            refresh = bool(updated["root_ts"] and (
+                role or alert != row["last_alert"] or since != row["healthy_since"]
+            ))
+            if refresh:
+                self._queue_parent_edit(conn, row["id"], now)
+            if not role:
+                return refresh
             event_id = str(uuid.uuid4())
             conn.execute(
                 """INSERT INTO notification_outbox (id,session_id,payload,created_at,next_attempt_at)
                    VALUES (%s,%s,%s,%s,%s)""",
-                (event_id, f"rollout-{event_id}", Jsonb(summary(row, role, alert)), now, now),
+                (event_id, f"rollout-{event_id}", Jsonb(summary(row, role, alert, now)), now, now),
             )
             return True
 
@@ -927,12 +991,14 @@ class PostgresDatabase:
         """Keep recovered context even when its Slack update needs another try."""
         from psycopg.types.json import Jsonb
 
-        with self._pool.connection() as conn:
+        with self._pool.connection() as conn, conn.transaction():
             row = conn.execute(
                 """UPDATE notification_outbox SET payload=%s
                    WHERE id=%s AND status='sending' AND attempts=%s RETURNING id""",
                 (Jsonb(payload), notification_id, attempts),
             ).fetchone()
+            if row and payload.get("incident_role") == "root":
+                self._queue_parent_edit(conn, payload["incident_id"], datetime.now(timezone.utc))
         return row is not None
 
     def claim_pending_notifications(self, now, limit=10):
@@ -952,7 +1018,8 @@ class PostgresDatabase:
                                   WHERE prior.payload->>'incident_id'=n.payload->>'incident_id'
                                     AND prior.payload->>'incident_role' <> 'recovery'
                                     AND prior.payload->>'type'='crash_alert' AND prior.status <> 'delivered'))
-                       ORDER BY n.next_attempt_at,n.id FOR UPDATE SKIP LOCKED LIMIT %s
+                       ORDER BY (n.payload->>'type'='rollout_status') IS TRUE,
+                                n.next_attempt_at,n.id FOR UPDATE SKIP LOCKED LIMIT %s
                    ) UPDATE notification_outbox o
                      SET status='sending', attempts=attempts+1, lease_until=%s
                      FROM due WHERE o.id=due.id RETURNING o.id,o.payload,o.attempts,due.standalone''',
@@ -963,7 +1030,10 @@ class PostgresDatabase:
     def mark_notification_delivered(self, notification_id, message_ts, now, *, attempts=None):
         with self._pool.connection() as conn:
             row = conn.execute(
-                """UPDATE notification_outbox SET status='delivered', delivered_at=%s,
+                """UPDATE notification_outbox SET
+                   status=CASE WHEN payload ? 'refresh_again' THEN 'pending' ELSE 'delivered' END,
+                   payload=CASE WHEN payload ? 'refresh_again' THEN payload - 'refresh_again' ELSE payload END,
+                   delivered_at=CASE WHEN payload ? 'refresh_again' THEN NULL ELSE %s END,
                    message_ts=%s,lease_until=NULL,last_error_type=NULL
                    WHERE id=%s AND status='sending' AND (%s::integer IS NULL OR attempts=%s)
                    RETURNING id""",

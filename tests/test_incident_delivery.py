@@ -77,7 +77,8 @@ def test_incident_routing(role):
         assert call.args == ("critical", "Pod Crash", "Crash evidence")
         assert call.kwargs["message_channel"] == "CINCIDENT"
         assert call.kwargs["notification_id"] == "notification"
-        assert call.kwargs.get("thread_ts") == ("1.2" if role == "member" else None)
+        assert call.kwargs["thread_ts"] == "1.2"
+        assert call.kwargs.get("reply_broadcast", False) is (role == "escalation")
 
 
 def test_root_binds_before_mark_and_reuses_binding_after_restart():
@@ -189,9 +190,10 @@ def test_standalone_uses_thread_if_binding_arrives_before_delivery():
     assert client.send_alert.call_args.kwargs["thread_ts"] == "1.2"
 
 
-def test_deleted_parent_falls_back_to_channel_without_losing_evidence():
+@pytest.mark.parametrize("role", ["member", "escalation", "recovery"])
+def test_deleted_parent_falls_back_to_channel_without_losing_evidence(role):
     from slack_sdk.errors import SlackApiError
-    db = Queue("member", ("CINCIDENT", "1.2"))
+    db = Queue(role, ("CINCIDENT", "1.2"))
     client = SlackNotifier("", "#alerts")
     client._client = Mock()
     client._client.chat_postMessage.side_effect = [
@@ -199,6 +201,8 @@ def test_deleted_parent_falls_back_to_channel_without_losing_evidence():
     assert drain(db, client) == 1
     first, second = client._client.chat_postMessage.call_args_list
     assert first.kwargs["thread_ts"] == "1.2"
+    assert first.kwargs.get("reply_broadcast", False) is (role == "escalation")
     assert "thread_ts" not in second.kwargs
+    assert "reply_broadcast" not in second.kwargs
     assert first.kwargs["client_msg_id"] == second.kwargs["client_msg_id"]
     assert second.kwargs["channel"] == "CINCIDENT"

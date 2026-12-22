@@ -9,6 +9,7 @@ import json
 import logging
 import math
 from monitor_state import deserialize_diff
+from rollout_incidents import parent_alert
 from schemas import HealthReport
 from slack_health import SlackDeliveryError, safe_error_type
 from crash_evidence_delivery import enrich_crash_payload, evidence_retry_delay
@@ -27,6 +28,20 @@ class NotificationDelivery:
         self._wake = asyncio.Event()
         self._loop = None
 
+    def _update_parent(self, incident_id):
+        # Edits have their own lease. Retrying one must never post the reply again.
+        with self.db.rollout_parent(incident_id) as current:
+            if not current:
+                raise SlackDeliveryError("IncidentThreadUnavailable")
+            try:
+                return self.notifier.send_alert(**parent_alert(current), raise_on_error=True)
+            except SlackDeliveryError as error:
+                if error.error_type != "MissingSlackMessage":
+                    raise
+                # A deleted alert cannot be edited. Replies have their own channel fallback.
+                log.info("Rollout parent was deleted, skipping its status update")
+                return current["root_ts"]
+
     def drain_once(self):
         if not self.notifier.enabled:
             return 0
@@ -44,7 +59,9 @@ class NotificationDelivery:
                 payload = row["payload"]
                 if isinstance(payload, str):
                     payload = json.loads(payload)
-                if payload.get("type") == "crash_evidence":
+                if payload.get("type") == "rollout_status":
+                    message_ts = self._update_parent(payload["incident_id"])
+                elif payload.get("type") == "crash_evidence":
                     updated, evidence_pending = enrich_crash_payload(payload)
                     # Save recovered evidence before Slack can fail or the
                     # container log can rotate away.
@@ -52,12 +69,16 @@ class NotificationDelivery:
                         row["id"], updated, attempts=row["attempts"],
                     ):
                         break
-                    message_ts = self.notifier.send_alert(
-                        updated["severity"], updated["title"], updated["message"],
-                        namespace=updated.get("namespace", ""),
-                        message_ts=payload["message_ts"], raise_on_error=True,
-                        message_channel=payload.get("message_channel"),
-                    )
+                    if updated.get("incident_role") == "root":
+                        # Saving root evidence also schedules a combined status edit.
+                        message_ts = updated["message_ts"]
+                    else:
+                        message_ts = self.notifier.send_alert(
+                            updated["severity"], updated["title"], updated["message"],
+                            namespace=updated.get("namespace", ""),
+                            message_ts=payload["message_ts"], raise_on_error=True,
+                            message_channel=payload.get("message_channel"),
+                        )
                     if not message_ts:
                         raise SlackDeliveryError("NoMessageTimestamp")
                     if evidence_pending:
@@ -82,11 +103,10 @@ class NotificationDelivery:
                             and all(isinstance(value, str) and value for value in thread)
                         ):
                             raise SlackDeliveryError("InvalidIncidentThread")
-                        if thread:
-                            if role == "member":
-                                routing = {"message_channel": thread[0], "thread_ts": thread[1]}
-                            elif role != "root":
-                                routing = {"message_channel": thread[0]}
+                        if thread and role != "root":
+                            routing = {"message_channel": thread[0], "thread_ts": thread[1]}
+                            if role == "escalation" and payload.get("reply_broadcast") is not False:
+                                routing["reply_broadcast"] = True
                         elif role not in {"root", "escalation"} and not row.get("standalone"):
                             raise SlackDeliveryError("IncidentThreadUnavailable")
                     elif role:
@@ -109,6 +129,7 @@ class NotificationDelivery:
                                 raise
                             # A deleted parent must not hold evidence in the retry queue forever.
                             del routing["thread_ts"]
+                            routing.pop("reply_broadcast", None)
                             message_ts = post()
                         channel = routing.get("message_channel") or getattr(self.notifier, "_channel_id", None)
                         if incident_id and role == "root":

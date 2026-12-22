@@ -445,16 +445,25 @@ require matching container names and connection diagnostics.
 Unknown causes, missing rollout evidence, OOM kills and sustained loops stay
 visible in the channel. A new termination in a grouped container gets a fresh
 evidence check. Three or more restarts trigger a separate channel alert.
-If the root has no Slack binding after two minutes, replies can post individually.
 
-The watcher checks open incidents on arrival and every 15 seconds. Lost
-availability, failed rollouts and unverified health trigger channel alerts.
+The watcher checks health on arrival and every 15 seconds. The first
+availability drop on the same controller stays in the thread if the first
+check runs within 30 seconds. Later regressions, failed rollouts, storage
+issues and unverified health broadcast to the channel from that thread.
+If Slack has no parent yet, escalations post directly to the channel.
+Other replies wait up to two minutes for the parent. A deleted parent
+also sends replies to the channel.
+
 Longhorn checks also cover CSI registrations, driver availability, volume
 health and read-write replica counts. The reader needs list access to CSINodes
 and Longhorn volumes and engines. An intentionally detached idle volume needs
-no running engine. A rollout still unhealthy after five minutes escalates.
-Recovery requires a minute of consecutive healthy checks without a new grouped
-crash. A stale check cannot close the incident.
+no running engine. A rollout still unhealthy after five minutes triggers a
+channel broadcast.
+
+The original alert shows the current status and crash count alongside the
+latest crash evidence. Recovery posts in the thread after a minute of
+consecutive healthy checks without a new grouped crash. A stale check cannot
+close the incident. Parent edits retry independently of replies.
 
 Watches resume from their resource version after disconnects and relist when
 Kubernetes expires that version. Startup lists catch current failures and restart
