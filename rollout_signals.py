@@ -4,6 +4,7 @@ import time
 from kubernetes import client
 from kubernetes.client.exceptions import ApiException
 from tools import k8s_client
+from rollout_incidents import AVAILABILITY_LOSS
 
 _TIMEOUT = (1, 2)
 _READERS = {"Deployment": "read_namespaced_deployment", "DaemonSet": "read_namespaced_daemon_set",
@@ -136,7 +137,7 @@ class RolloutSignals:
         if desired is None or desired <= 0:
             return 'unknown', 'Availability evidence incomplete'
         if ready < desired:
-            return 'critical', 'Controller availability below desired count'
+            return 'critical', AVAILABILITY_LOSS
         if kind == 'Deployment' and (_get(s, 'replicas') or 0) > updated:
             return 'progressing', 'Old Deployment replicas remain'
         if updated < desired or _active(obj, kind):

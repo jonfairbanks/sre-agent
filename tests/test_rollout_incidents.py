@@ -144,3 +144,35 @@ def test_relist_after_rollout_does_not_hide_later_oom():
     w.evidence_collector.return_value = evidence("memory", "OOMKilled (exit 137).")
     assert "exit 137" in alert(w, reason="OOMKilled")["message"]
     assert w.db.enqueue_crash_alert.call_args.args[0].endswith("/escalated/OOMKilled")
+
+
+@pytest.mark.parametrize("reason,first_check,elapsed,longhorn,broadcast", [
+    ("web (Controller availability below desired count)", True, 0, False, False),
+    ("web (Controller availability below desired count)", False, 15, False, True),
+    ("web (Controller availability below desired count)", True, 60, False, True),
+    ("web (Controller availability below desired count)", True, 0, True, True),
+    ("web (Controller reports a failed rollout)", True, 0, False, True),
+    ("Storage volume data is degraded", True, 0, True, True),
+    ("Controller status unavailable", True, 0, False, True),
+    ("web (Controller availability below desired count). Additional failure", True, 0, False, True),
+])
+def test_only_immediate_availability_detail_stays_in_thread(reason, first_check, elapsed, longhorn, broadcast):
+    from rollout_incidents import summary
+
+    row = dict(id="id", context=dict(CTX, name="web", longhorn=longhorn, cause="Unavailable"), members=["web"],
+               created_at=NOW, last_check=None if first_check else NOW, crash_count=1)
+    assert summary(row, "escalation", reason, NOW + timedelta(seconds=elapsed))["reply_broadcast"] is broadcast
+
+
+def test_long_storage_failure_keeps_sustained_reason_visible():
+    from rollout_incidents import parent_alert, summary
+
+    row = dict(id="id", context=dict(CTX, cause="Storage unavailable"), members=["manager"],
+               created_at=NOW, last_check=NOW, healthy_since=None, closed_at=None, last_alert=None,
+               crash_count=1, root_channel="C", root_ts="1.0", evidence="Crash log")
+    later = NOW + timedelta(minutes=5)
+    _, row["last_alert"], role = transition(row, "critical", "Volume degraded. " * 240, later)
+    escalation = summary(row, role, row["last_alert"], later)
+    assert escalation["reply_broadcast"]
+    assert "five minutes" in escalation["message"]
+    assert "five minutes" in parent_alert(row)["message"]
