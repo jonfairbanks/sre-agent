@@ -1,4 +1,7 @@
-FROM python:3.12-slim
+FROM python:3.14-slim
+
+# CPython gh-158313 fixes stale TLS errors on reused threads.
+RUN python -c 'import sys; assert sys.version_info >= (3, 14, 11), "Python 3.14.11 or newer required"'
 
 LABEL org.opencontainers.image.source="https://github.com/jonfairbanks/sre-agent"
 
