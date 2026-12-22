@@ -286,3 +286,38 @@ def test_socket_routes_messages_and_mentions_separately(api_state, monkeypatch, 
     assert "bolt_unhandled_request" in caplog.text
     assert "bolt_response_failed" in caplog.text
     assert "private" not in caplog.text
+
+
+@pytest.mark.parametrize("watcher_status", [None, {"running": True}])
+def test_watch_metrics_tolerate_absent_and_legacy_status(api_state, monkeypatch, watcher_status):
+    if watcher_status is not None:
+        monkeypatch.setattr(api, "_crash_watcher", SimpleNamespace(status=lambda: watcher_status))
+    response = TestClient(api.app).get("/metrics")
+    assert response.status_code == 200
+    assert "sre_agent_crash_watch_" not in response.text
+
+
+def test_watch_metrics_use_fixed_labels_and_omit_unknown_recovery(api_state, monkeypatch):
+    status = {"watches": {
+        "pods": {"disconnects": {"expired": 2, "transport": 1, "private-token": 99},
+                 "recoveries": 3, "relists": 2, "last_recovery_seconds": 0.25,
+                 "disconnected_seconds": 0.0, "expired_gaps": 2},
+        "events": {"disconnects": {}, "recoveries": 0, "relists": 0,
+                   "last_recovery_seconds": None, "disconnected_seconds": 4.5,
+                   "expired_gaps": 0},
+        "private-resource": {"recoveries": 100},
+    }}
+    monkeypatch.setattr(api, "_crash_watcher", SimpleNamespace(status=lambda: status))
+    text = TestClient(api.app).get("/metrics").text
+    prefix = "sre_agent_crash_watch_"
+    assert f'# TYPE {prefix}disconnects_total counter' in text
+    assert f'{prefix}disconnects_total{{watch="pods",reason="expired"}} 2\n' in text
+    assert f'{prefix}disconnects_total{{watch="events",reason="handler"}} 0\n' in text
+    for suffix, value in (("recoveries_total", 3), ("relists_total", 2),
+                          ("last_recovery_seconds", 0.25), ("disconnected_seconds", 0.0),
+                          ("expired_gaps_total", 2)):
+        assert f'{prefix}{suffix}{{watch="pods"}} {value}\n' in text
+    assert f'{prefix}disconnected_seconds{{watch="events"}} 4.5\n' in text
+    assert f'{prefix}last_recovery_seconds{{watch="events"}}' not in text
+    assert "private-token" not in text
+    assert "private-resource" not in text

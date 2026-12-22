@@ -1217,7 +1217,7 @@ def runtime_status():
 
 @app.get("/metrics", response_class=PlainTextResponse)
 def runtime_metrics():
-    """Fixed metric names with no resource, request, or identity labels."""
+    """Fixed metric names and bounded labels without resource or identity data."""
     status = runtime_status()
     slack = status["slack"]
     socket, outbound = slack["socket"], slack["outbound"]
@@ -1252,6 +1252,31 @@ def runtime_metrics():
             if check.get("analysis_valid") is not None:
                 values["sre_agent_monitor_last_analysis_valid"] = ("gauge", int(check["analysis_valid"]))
     text = "".join(f"# TYPE {name} {kind}\n{name} {value}\n" for name, (kind, value) in values.items())
+    watches = (status.get("crash_watcher") or {}).get("watches") or {}
+    watch_metrics = {
+        "disconnects_total": ("counter", "disconnects"),
+        "recoveries_total": ("counter", "recoveries"),
+        "relists_total": ("counter", "relists"),
+        "last_recovery_seconds": ("gauge", "last_recovery_seconds"),
+        "disconnected_seconds": ("gauge", "disconnected_seconds"),
+        "expired_gaps_total": ("counter", "expired_gaps"),
+    }
+    for suffix, (kind, key) in watch_metrics.items():
+        samples = []
+        for watch_name in ("pods", "events"):
+            state = watches.get(watch_name)
+            if not isinstance(state, dict):
+                continue
+            if key == "disconnects":
+                counts = state.get(key) or {}
+                for reason in ("expired", "api", "transport", "handler", "other"):
+                    samples.append((f'watch="{watch_name}",reason="{reason}"', counts.get(reason, 0)))
+            elif state.get(key) is not None:
+                samples.append((f'watch="{watch_name}"', state[key]))
+        if samples:
+            name = f"sre_agent_crash_watch_{suffix}"
+            text += f"# TYPE {name} {kind}\n"
+            text += "".join(f"{name}{{{labels}}} {value}\n" for labels, value in samples)
     return PlainTextResponse(text, media_type="text/plain; version=0.0.4")
 
 
