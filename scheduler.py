@@ -7,6 +7,7 @@ This replaces the previous approach that ran the full Deep Agents orchestrator
 """
 from __future__ import annotations
 import asyncio
+from contextlib import contextmanager
 import json
 import logging
 import os
@@ -1419,7 +1420,7 @@ def _monitor_status_changed(report, db) -> bool:
 # ---------------------------------------------------------------------------
 
 class MonitoringScheduler:
-    def __init__(self, agent, notifier, interval_minutes: int = 30, db=None, delivery=None):
+    def __init__(self, agent, notifier, interval_minutes: int = 30, db=None, delivery=None, database_url=""):
         # agent is kept for API compatibility but is NOT used for scheduled checks
         self._agent = agent
         self._notifier = notifier
@@ -1436,6 +1437,8 @@ class MonitoringScheduler:
         self._db = db
         self._delivery = delivery
         self._check_lock = threading.Lock()
+        self._database_url = database_url
+        self._next_delay = self._interval
 
     async def start(self):
         if self._stop_task is not None:
@@ -1469,6 +1472,12 @@ class MonitoringScheduler:
         if self._inflight_checks:
             await asyncio.gather(*tuple(self._inflight_checks), return_exceptions=True)
 
+    async def pause_background(self):
+        """Drain background ownership while allowing manual standby checks."""
+        await self.stop()
+        self._stop_task = None
+        self._stopping = False
+
     async def trigger_now(self) -> str:
         """Trigger an immediate health check outside the schedule. Returns session_id."""
         return await self._run_check()
@@ -1481,28 +1490,52 @@ class MonitoringScheduler:
         # Stagger the first run by 30s to let the pod fully start
         await asyncio.sleep(30)
         while self._running:
+            self._next_delay = self._interval
             try:
-                await self._run_check()
+                await self._run_check(scheduled=True)
             except Exception:
                 log.exception("Scheduled health check failed")
-            await asyncio.sleep(self._interval)
+            await asyncio.sleep(max(1, self._next_delay))
 
-    async def _run_check(self) -> str:
+    async def _run_check(self, scheduled=False) -> str:
         if self._stopping:
             raise RuntimeError("Monitoring scheduler is stopping")
         session_id = f"sched-{uuid.uuid4().hex[:8]}"
         log.info("Starting scheduled health check (session=%s)", session_id)
 
         loop = asyncio.get_running_loop()
-        check = loop.run_in_executor(None, self._do_check, session_id)
+        check = (loop.run_in_executor(None, self._do_coordinated_check, session_id, scheduled)
+                 if self._database_url else loop.run_in_executor(None, self._do_check, session_id))
         self._inflight_checks.add(check)
         check.add_done_callback(self._inflight_checks.discard)
         await asyncio.shield(check)
         return session_id
 
+    @contextmanager
+    def observation_lock(self):
+        """Use the same lock order for every incident-state observer."""
+        with self._check_lock:
+            if self._database_url:
+                from worker_leadership import check_ownership
+                with check_ownership(self._database_url) as conn:
+                    yield conn
+            else:
+                yield None
+
+    def _do_coordinated_check(self, session_id, scheduled):
+        from worker_leadership import reserve_cadence, cadence_delay
+
+        with self.observation_lock() as conn:
+            if scheduled and self._stopping:
+                return
+            if scheduled and not reserve_cadence(conn, self._interval):
+                self._next_delay = cadence_delay(conn)
+                return
+            self._do_check_locked(session_id)
+
     def _do_check(self, session_id: str):
         """Serialize manual and scheduled checks before observing incident state."""
-        with self._check_lock:
+        with self.observation_lock():
             self._do_check_locked(session_id)
 
     def _do_check_locked(self, session_id: str):

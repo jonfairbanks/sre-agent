@@ -159,7 +159,7 @@ def test_manual_slack_check_reconciles_then_persists_and_queues(api_state, monke
     db = Mock(available=True)
     db.load_tracked_findings.return_value = {}  # typed diff tests cover tracked rows
     monkeypatch.setattr(api, "_db", db)
-    monkeypatch.setattr(api, "_scheduler", SimpleNamespace(_check_lock=threading.Lock()))
+    monkeypatch.setattr(api, "_scheduler", SimpleNamespace(observation_lock=threading.Lock))
     notifier = Mock(enabled=True)
     delivery = Mock()
     monkeypatch.setattr(api, "_notifier", notifier)
