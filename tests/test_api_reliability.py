@@ -229,3 +229,59 @@ def test_metrics_include_queue_age_and_stale_last_check(api_state, monkeypatch):
     assert "sre_agent_monitor_last_check_timestamp_seconds" in text
     since = db.recent_monitor_checks.call_args.kwargs["since"]
     assert (now - since).days >= 29
+
+
+def test_socket_routes_messages_and_mentions_separately(api_state, monkeypatch, caplog):
+    from functools import partial
+    import logging
+    import slack_bolt
+    import slack_bolt.adapter.socket_mode
+    from slack_bolt.adapter.socket_mode.internals import run_bolt_app, send_response
+    from slack_sdk import WebClient
+    from slack_sdk.socket_mode.request import SocketModeRequest
+    from slack_sdk.web.slack_response import SlackResponse
+    from slack_notifier import SlackNotifier
+
+    monkeypatch.setenv("SLACK_BOT_TOKEN", "xoxb-test")
+    monkeypatch.setenv("SLACK_APP_TOKEN", "xapp-test")
+    monkeypatch.setattr(api, "_notifier", SlackNotifier("xoxb-test", "C1"))
+    monkeypatch.setattr(api, "_executor", Mock())
+    monkeypatch.setattr(api, "_sessions", {})
+    auth = SlackResponse(client=None, http_verb="POST", api_url="", req_args={}, headers={},
+                         data={"ok": True, "team_id": "T1", "user_id": "U1", "bot_id": "B1"},
+                         status_code=200)
+    monkeypatch.setattr(WebClient, "auth_test", Mock(return_value=auth))
+    monkeypatch.setattr(WebClient, "api_call", Mock(side_effect=AssertionError("Unexpected Web API call")))
+    # Dispatch synchronously through Bolt, with no live socket or background listener.
+    monkeypatch.setattr(slack_bolt, "App", partial(slack_bolt.App, process_before_response=True))
+    handler = Mock()
+    monkeypatch.setattr(slack_bolt.adapter.socket_mode, "SocketModeHandler", handler)
+    caplog.set_level(logging.INFO, logger="sre-agent.slack")
+    api._start_slack_bolt(None)
+    app = handler.call_args.args[0]
+    socket = handler.return_value.client
+
+    def dispatch(event_type, **fields):
+        socket.send_socket_mode_response.reset_mock()
+        request = SocketModeRequest(type="events_api", envelope_id="E1", payload={
+            "type": "event_callback", "team_id": "T1", "api_app_id": "A1",
+            "event": {"type": event_type, "user": "U2", "channel": "C1", "ts": "1.0",
+                      "text": "<@U1> private-question", **fields},
+        })
+        response = run_bolt_app(app, request)
+        send_response(socket, request, response, 0)
+        return socket.send_socket_mode_response.call_count
+
+    assert dispatch("message") == 1
+    assert dispatch("message", subtype="message_changed") == 1
+    api._executor.submit.assert_not_called()
+    assert not api._sessions
+    assert dispatch("app_mention") == 1
+    api._executor.submit.assert_called_once()
+    WebClient.api_call.assert_not_called()
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+
+    assert dispatch("unknown_private_event") == 0
+    assert "bolt_unhandled_request" in caplog.text
+    assert "bolt_response_failed" in caplog.text
+    assert "private" not in caplog.text
