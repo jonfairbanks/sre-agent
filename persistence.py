@@ -258,7 +258,7 @@ class NullDatabase:
     def open_rollout_incidents(self):
         return []
 
-    def observe_rollout(self, row, state, reason, now):
+    def observe_rollout(self, row, state, reason, now, availability=None):
         return False
 
     def rollout_parent(self, incident_id):
@@ -831,9 +831,9 @@ class PostgresDatabase:
         if row["root_ts"]:
             self._queue_parent_edit(conn, row["id"], now)
         role = "root" if row["crash_count"] == 1 else "member"
-        title = "Rollout Crash Detected" if role == "root" else "Related Rollout Crash"
         return {**payload, "incident_id": row["id"], "incident_role": role,
-                "title": f"{title} ({ctx['name']}, {ctx['cause']})"[:240]}
+                "crash_count": row["crash_count"],
+                "title": "Rollout Crash Detected" if role == "root" else "Related Rollout Crash"}
 
     def recorded_rollout(self, key):
         with self._pool.connection() as conn:
@@ -915,35 +915,39 @@ class PostgresDatabase:
         with self._pool.connection() as conn:
             return conn.execute("SELECT * FROM rollout_incidents WHERE closed_at IS NULL ORDER BY created_at").fetchall()
 
-    def observe_rollout(self, row, state, reason, now):
+    def observe_rollout(self, row, state, reason, now, availability=None):
         """Commit one fresh observation and its possible notification together."""
         from psycopg.types.json import Jsonb
         from rollout_incidents import transition, summary
 
         since, alert, role = transition(row, state, reason, now)
+        # Count changes refresh the parent without changing escalation identity.
+        context = {**row["context"], "availability": availability}
         with self._pool.connection() as conn, conn.transaction():
             # Reject stale reads if another observer or a new crash raced the API calls.
             updated = conn.execute(
-                """UPDATE rollout_incidents SET last_check=%s, healthy_since=%s, last_alert=%s, closed_at=%s
+                """UPDATE rollout_incidents SET last_check=%s, healthy_since=%s, last_alert=%s, closed_at=%s, context=%s
                    WHERE id=%s AND closed_at IS NULL AND crash_count=%s
                    AND last_check IS NOT DISTINCT FROM %s RETURNING id,root_ts""",
-                (now, since, alert, now if role == "recovery" else None,
+                (now, since, alert, now if role == "recovery" else None, Jsonb(context),
                  row["id"], row["crash_count"], row["last_check"]),
             ).fetchone()
             if not updated:
                 return False
             refresh = bool(updated["root_ts"] and (
                 role or alert != row["last_alert"] or since != row["healthy_since"]
+                or availability != row["context"].get("availability")
             ))
             if refresh:
                 self._queue_parent_edit(conn, row["id"], now)
             if not role:
                 return refresh
             event_id = str(uuid.uuid4())
+            payload = summary({**row, "context": context}, role, alert, now)
             conn.execute(
                 """INSERT INTO notification_outbox (id,session_id,payload,created_at,next_attempt_at)
                    VALUES (%s,%s,%s,%s,%s)""",
-                (event_id, f"rollout-{event_id}", Jsonb(summary(row, role, alert, now)), now, now),
+                (event_id, f"rollout-{event_id}", Jsonb(payload), now, now),
             )
             return True
 

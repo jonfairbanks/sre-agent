@@ -31,6 +31,7 @@ def test_deployment_identity_and_recovery():
     ctx = signal.identify('apps', 'web-123', 'pod', pod())
     assert ctx['key'] == 'apps:controller:2'
     assert ctx['member'] == 'web'
+    assert ctx['availability'] == {'ready': 2, 'desired': 2}
     assert signal.inspect(ctx, ['web'])[0] == 'progressing'
     apps.read_namespaced_deployment.return_value = controller()
     assert signal.inspect(ctx, ['web'])[0] == 'healthy'
@@ -61,9 +62,10 @@ def test_api_errors_and_identity_changes_are_unknown():
     ctx = signal.identify('apps', 'web-123', 'pod', pod())
     apps.read_namespaced_deployment.return_value['metadata']['generation'] = 3
     assert signal.inspect(ctx, ['web'])[0] == 'unknown'
+    assert signal.inspect(ctx, ['web'])[2] is None
     apps.read_namespaced_deployment.side_effect = RuntimeError('private API response')
     assert signal.identify('apps', 'web-123', 'pod', pod()) is None
-    assert signal.inspect(ctx, ['web']) == ('unknown', 'Kubernetes observation unavailable')
+    assert signal.inspect(ctx, ['web']) == ('unknown', 'Kubernetes observation unavailable', None)
 
 
 def test_daemonset_and_statefulset_identity():
@@ -71,11 +73,17 @@ def test_daemonset_and_statefulset_identity():
     ds = controller('DaemonSet', desiredNumberScheduled=2, updatedNumberScheduled=1, numberAvailable=2)
     ds['metadata']['uid'] = 'rs'
     apps.read_namespaced_daemon_set.return_value = ds
-    assert signal.identify('apps', 'web-123', 'pod', pod('DaemonSet', 'web'))['kind'] == 'DaemonSet'
+    ds['status']['numberAvailable'] = 1
+    ctx = signal.identify('apps', 'web-123', 'pod', pod('DaemonSet', 'web'))
+    assert ctx['kind'] == 'DaemonSet'
+    assert signal.inspect(ctx, ['web'])[2] == {'ready': 1, 'desired': 2}
     ss = controller('StatefulSet', currentRevision='old', updateRevision='new', readyReplicas=2)
     ss['metadata']['uid'] = 'rs'
     apps.read_namespaced_stateful_set.return_value = ss
-    assert signal.identify('apps', 'web-123', 'pod', pod('StatefulSet', 'web'))['kind'] == 'StatefulSet'
+    ctx = signal.identify('apps', 'web-123', 'pod', pod('StatefulSet', 'web'))
+    assert ctx['kind'] == 'StatefulSet'
+    ss['status']['readyReplicas'] = 0
+    assert signal.inspect(ctx, ['web'])[2] == {'ready': 0, 'desired': 2}
 
 
 def test_longhorn_checks_family_and_degraded_volumes():
@@ -152,7 +160,7 @@ def test_controller_loss_survives_subsequent_read_errors():
     apps.read_namespaced_daemon_set.return_value['status']['numberAvailable'] = 0
     apps.read_namespaced_deployment.side_effect = RuntimeError('read unavailable')
     signal._custom.list_namespaced_custom_object.side_effect = RuntimeError('read unavailable')
-    state, reason = signal.inspect(ctx, ['longhorn-manager'])
+    state, reason, _ = signal.inspect(ctx, ['longhorn-manager'])
     assert state == 'critical'
     assert 'availability below desired' in reason
 
@@ -238,7 +246,7 @@ def test_csi_registration_loss_and_recovery():
     inventory = signal._storage.list_csi_node.return_value
     assert signal.inspect(ctx, ['longhorn-manager'])[0] == 'healthy'
     inventory['items'][1]['spec']['drivers'] = []
-    state, reason = signal.inspect(ctx, ['longhorn-manager'])
+    state, reason, _ = signal.inspect(ctx, ['longhorn-manager'])
     assert state == 'critical' and 'registration' in reason
     inventory['items'][1]['spec']['drivers'] = [{'name': 'driver.longhorn.io'}]
     assert signal.inspect(ctx, ['longhorn-manager'])[0] == 'healthy'

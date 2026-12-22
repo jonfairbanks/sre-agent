@@ -108,13 +108,20 @@ def test_missing_parent_retries_without_posting(role):
 def test_member_evidence_updates_original_reply_in_original_channel():
     db, client = Queue("member", ("CINCIDENT", "1.2")), notifier()
     db.payload["crash_evidence"] = {"capture_count": 0}
+    db.payload.update(crash_count=2, rollout=dict(kind="DaemonSet", name="manager", generation=7,
+                                                 member="driver", cause="CSI socket unavailable"))
     assert drain(db, client) == 1
+    assert db.payload["message"] == "Crash evidence"
     assert db.payload["message_ts"] == "2.3"
     assert db.payload["message_channel"] == "CINCIDENT"
     assert db.payload["incident_id"] == INCIDENT
     db.claimed = False
-    with patch("notification_delivery.enrich_crash_payload", return_value=(db.payload, False)):
+    enriched = dict(db.payload, message="Recovered log")
+    with patch("notification_delivery.enrich_crash_payload", return_value=(enriched, False)):
         assert drain(db, client) == 1
+    message = client.send_alert.call_args.args[2]
+    assert message.count("*Crash Evidence*") == 1 and message.endswith("Recovered log")
+    assert "*Crashes* 2" in message and "driver" in message
     call = client.send_alert.call_args.kwargs
     assert call["message_ts"] == "2.3"
     assert call["message_channel"] == "CINCIDENT"

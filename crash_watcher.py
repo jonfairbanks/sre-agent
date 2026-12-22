@@ -533,10 +533,10 @@ class CrashWatcher:
             if self._stop.is_set():
                 break
             try:
-                state, reason = self.signals.inspect(row["context"], row["members"])
+                state, reason, availability = self.signals.inspect(row["context"], row["members"])
             except Exception:
-                state, reason = "unknown", "Rollout health check failed"
-            if self.db.observe_rollout(row, state, reason, self.clock()) and self.delivery is not None:
+                state, reason, availability = "unknown", "Rollout health check failed", None
+            if self.db.observe_rollout(row, state, reason, self.clock(), availability) and self.delivery is not None:
                 self.delivery.wake()
 
     def _monitor_rollouts(self):

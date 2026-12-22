@@ -94,9 +94,21 @@ def test_generic_dependency_requires_matching_target_container_and_generation():
     def key(port=80, name="app", generation=4):
         ctx = dict(CTX, key=f"apps:abc:{generation}", longhorn=False, name="web", generation=generation)
         line = f"startup: dial tcp 192.0.2.1:{port}: connect: connection refused"
-        return alert(watcher(line, context=ctx), container=name)["rollout"]["key"]
+        rollout = alert(watcher(line, context=ctx), container=name)["rollout"]
+        assert rollout["container"] == name and rollout["cause"] == "Connection refused"
+        return rollout["key"]
     assert key() == key()
     assert len({key(), key(81), key(name="sidecar"), key(generation=5)}) == 4
+
+
+def test_watcher_passes_availability_separately_from_the_alert_reason():
+    w = watcher()
+    row = dict(context=CTX, members=["csi-attacher"])
+    w.db.open_rollout_incidents.return_value = [row]
+    counts = {"ready": 1, "desired": 2}
+    w.signals.inspect.return_value = "critical", "Volume degraded", counts
+    w._reconcile_rollouts()
+    w.db.observe_rollout.assert_called_once_with(row, "critical", "Volume degraded", NOW, counts)
 
 
 def test_health_checks_retry_and_do_not_depend_on_another_crash():
@@ -105,7 +117,7 @@ def test_health_checks_retry_and_do_not_depend_on_another_crash():
     w.db.open_rollout_incidents.return_value = [row]
     w.signals.inspect.side_effect = TimeoutError()
     w._reconcile_rollouts()
-    w.db.observe_rollout.assert_called_once_with(row, "unknown", "Rollout health check failed", NOW)
+    w.db.observe_rollout.assert_called_once_with(row, "unknown", "Rollout health check failed", NOW, None)
     w.delivery.wake.assert_called_once()
 
 
@@ -174,5 +186,6 @@ def test_long_storage_failure_keeps_sustained_reason_visible():
     _, row["last_alert"], role = transition(row, "critical", "Volume degraded. " * 240, later)
     escalation = summary(row, role, row["last_alert"], later)
     assert escalation["reply_broadcast"]
-    assert "five minutes" in escalation["message"]
-    assert "five minutes" in parent_alert(row)["message"]
+    assert escalation["title"] == parent_alert(row)["title"] == "Rollout Still Unhealthy After Five Minutes"
+    assert "Volume degraded" in escalation["message"]
+    assert "Crash log" in parent_alert(row)["message"]

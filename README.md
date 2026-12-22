@@ -460,8 +460,12 @@ and Longhorn volumes and engines. An intentionally detached idle volume needs
 no running engine. A rollout still unhealthy after five minutes triggers a
 channel broadcast.
 
-The original alert shows the current status and crash count alongside the
-latest crash evidence. Recovery posts in the thread after a minute of
+The original alert, escalations and recovery share a summary of the controller,
+generation, availability, container, failure and crash count. Availability
+shows available replicas for Deployments, available nodes for DaemonSets and
+ready replicas for StatefulSets. A count change updates the original alert
+without sending another escalation. The alert keeps the crash evidence below
+the summary. Recovery posts in the thread after a minute of
 consecutive healthy checks without a new grouped crash. A stale check cannot
 close the incident. Parent edits retry independently of replies.
 
