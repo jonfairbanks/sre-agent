@@ -289,8 +289,9 @@ def test_full_incident_delivers_every_crash_plus_escalation_and_one_recovery(db)
     calls = client.send_alert.call_args_list[:7]
     edit = client.send_alert.call_args_list[7].kwargs
     assert edit["message_ts"] == "1.2"
-    assert "Crash reports: 6" in edit["message"]
-    assert {c.args[2] for c in calls} == {"unrelated"} | {f"evidence {i}" for i in range(6)}
+    assert "*Crashes* 6" in edit["message"]
+    assert {c.args[2].splitlines()[-1] for c in calls} == {"unrelated"} | {f"evidence {i}" for i in range(6)}
+    assert sum("*Crash Evidence*" in c.args[2] for c in calls) == 6
     assert [c.kwargs.get("thread_ts") for c in calls].count("1.2") == 5
     assert "thread_ts" not in calls[0].kwargs and "thread_ts" not in calls[-1].kwargs
     for seconds in range(0, 76, 15):
@@ -346,8 +347,8 @@ def test_five_minute_broadcast_and_parent_status_with_evidence_retries(db, monke
     observe(300, "critical", reason)
     assert post.call_count == 3
     assert post.call_args.kwargs["reply_broadcast"] is True
-    assert "five minutes" in post.call_args.kwargs["text"]
-    assert "five minutes" in latest() and "Recovered evidence" in latest()
+    assert "Rollout Still Unhealthy After Five Minutes" in post.call_args.kwargs["text"]
+    assert "Rollout Still Unhealthy After Five Minutes" in latest() and "Recovered evidence" in latest()
     observe(315, "critical", reason)
     assert post.call_count == 3
     observe(330, "healthy", "")
@@ -359,6 +360,83 @@ def test_five_minute_broadcast_and_parent_status_with_evidence_retries(db, monke
     assert "reply_broadcast" not in post.call_args.kwargs
     assert [c.kwargs.get("thread_ts") for c in post.call_args_list] == [None, "1.0", "1.0", "1.0"]
     assert db.delivery_status()["pending"] == 0
+
+
+def test_rollout_layout_uses_fresh_counts_without_reposting(db):
+    ctx = dict(key="apps:uid:2:web", namespace="apps", name="web", member="web",
+               kind="Deployment", generation=2, container="api", cause="Connection refused",
+               availability={"ready": 0, "desired": 2})
+    assert db.enqueue_crash_alert("one", dict(PAYLOAD, rollout=ctx, namespace="apps", message="Original log"))
+    client = SlackNotifier("", "C1")
+    client._client = Mock()
+    post, edit = client._client.chat_postMessage, client._client.chat_update
+    post.side_effect = [{"channel": "C1", "ts": f"{i}.0"} for i in range(1, 5)]
+    edit.return_value = {"channel": "C1", "ts": "1.0"}
+    start = db.open_rollout_incidents()[0]["created_at"]
+    now = start + timedelta(seconds=1)
+    delivery = NotificationDelivery(db, client, clock=lambda: now)
+    assert delivery.drain_once() == 1
+
+    def observe(seconds, ready):
+        nonlocal now
+        now = start + timedelta(seconds=seconds)
+        row, = db.open_rollout_incidents()
+        state, reason = ("healthy", "") if ready == 2 else ("critical", "web (Controller availability below desired count)")
+        db.observe_rollout(row, state, reason, now, {"ready": ready, "desired": 2})
+        delivery.drain_once()
+
+    def check(method, ready, recovered=False):
+        sent = method.call_args.kwargs
+        blocks = sent.get("blocks") or sent["attachments"][0]["blocks"]
+        body = blocks[1]["text"]["text"]
+        assert body.count("`web`") == 1 and "Workloads" not in body
+        assert body.splitlines()[:5] == [
+            "*Deployment* `web` · Generation 2", f"*Availability* {ready}/2 replicas", "*Container* `api`",
+            ("*Original Failure*" if recovered else "*Failure*") + " Connection refused", "*Crashes* 1",
+        ]
+        assert "Controller availability" not in body
+        assert "Original log" not in sent["text"]
+        assert "`web`" in sent["text"]
+        return body
+
+    check(post, 0)
+    observe(2, 0)
+    check(post, 0)
+    assert post.call_count == 2 and not post.call_args.kwargs.get("reply_broadcast")
+    observe(30, 1)
+    check(edit, 1)
+    assert post.call_count == 2
+    observe(300, 1)
+    check(post, 1)
+    assert post.call_args.kwargs["reply_broadcast"]
+    assert "Rollout Still Unhealthy After Five Minutes" in post.call_args.kwargs["text"]
+    observe(315, 2)
+    assert "Waiting for one minute" in check(edit, 2, recovered=True)
+    for seconds in range(330, 376, 15):
+        observe(seconds, 2)
+    assert "Healthy for one minute" in check(post, 2, recovered=True)
+    assert post.call_count == 4 and not post.call_args.kwargs.get("reply_broadcast")
+    assert "Healthy for one minute" in check(edit, 2, recovered=True)
+    assert "Original log" in str(edit.call_args.kwargs["blocks"])
+    assert edit.call_args.kwargs["ts"] == "1.0"
+
+
+def test_unknown_observation_clears_old_counts_and_keeps_the_warning(db):
+    payload = rollout_payload()
+    payload["rollout"]["availability"] = {"ready": 1, "desired": 2}
+    assert db.enqueue_crash_alert("first", payload)
+    client = Mock(enabled=True, _channel_id="C")
+    client.send_alert.return_value = "1.0"
+    delivery = NotificationDelivery(db, client)
+    assert delivery.drain_once() == 1
+    row, = db.open_rollout_incidents()
+    assert db.observe_rollout(row, "unknown", "Controller status unavailable", datetime.now(timezone.utc))
+    assert delivery.drain_once() == 2
+    reply, edit = client.send_alert.call_args_list[-2:]
+    assert reply.kwargs["reply_broadcast"]
+    for message in [reply.args[2], edit.kwargs["message"]]:
+        assert "*Availability* Unknown" in message and "1/2" not in message
+        assert "Controller status unavailable" in message
 
 
 def test_parent_edit_failure_does_not_resend_alert_or_regress_on_retry(db):
@@ -402,7 +480,7 @@ def test_parent_change_during_edit_is_not_lost_or_reposted(db):
     assert db.enqueue_crash_alert("second", rollout_payload())
     assert db.mark_notification_delivered(edit["id"], "1.0", now, attempts=edit["attempts"])
     assert delivery.drain_once() == 2
-    assert "Crash reports: 2" in client.send_alert.call_args.kwargs["message"]
+    assert "*Crashes* 2" in client.send_alert.call_args.kwargs["message"]
     assert client.send_alert.call_args.kwargs["severity"] == "critical"
     assert not db.mark_notification_delivered(edit["id"], "1.0", now, attempts=edit["attempts"])
     assert db.delivery_status()["pending"] == 0

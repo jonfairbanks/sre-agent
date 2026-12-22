@@ -9,7 +9,7 @@ import json
 import logging
 import math
 from monitor_state import deserialize_diff
-from rollout_incidents import parent_alert
+from rollout_incidents import crash_message, parent_alert
 from schemas import HealthReport
 from slack_health import SlackDeliveryError, safe_error_type
 from crash_evidence_delivery import enrich_crash_payload, evidence_retry_delay
@@ -74,7 +74,7 @@ class NotificationDelivery:
                         message_ts = updated["message_ts"]
                     else:
                         message_ts = self.notifier.send_alert(
-                            updated["severity"], updated["title"], updated["message"],
+                            updated["severity"], updated["title"], crash_message(updated),
                             namespace=updated.get("namespace", ""),
                             message_ts=payload["message_ts"], raise_on_error=True,
                             message_channel=payload.get("message_channel"),
@@ -118,7 +118,7 @@ class NotificationDelivery:
                     else:
                         def post():
                             return self.notifier.send_alert(
-                                payload["severity"], payload["title"], payload["message"],
+                                payload["severity"], payload["title"], crash_message(payload),
                                 namespace=payload.get("namespace", ""),
                                 notification_id=row["id"], raise_on_error=True, **routing,
                             )

@@ -40,6 +40,30 @@ def _active(obj, kind):
     return bool(_get(s, 'update_revision') and _get(s, 'current_revision') != _get(s, 'update_revision'))
 
 
+def _counts(obj, kind):
+    s, spec = _get(obj, 'status'), _get(obj, 'spec')
+    if kind == 'DaemonSet':
+        desired = _get(s, 'desired_number_scheduled')
+        ready, updated = _get(s, 'number_available') or 0, _get(s, 'updated_number_scheduled') or 0
+    else:
+        desired = _get(spec, 'replicas', 1)
+        ready, updated = _get(s, 'available_replicas') or 0, _get(s, 'updated_replicas') or 0
+        if kind == 'StatefulSet':
+            ready = _get(s, 'ready_replicas') or 0
+    return ready, desired, updated
+
+
+def _availability(obj, kind):
+    status, meta = _get(obj, 'status'), _get(obj, 'metadata')
+    observed = _get(status, 'observed_generation')
+    if observed is None or observed < _get(meta, 'generation', 0):
+        return None
+    ready, desired, _ = _counts(obj, kind)
+    if not isinstance(desired, int) or desired <= 0 or not isinstance(ready, int):
+        return None
+    return {"ready": ready, "desired": desired}
+
+
 class RolloutSignals:
     def __init__(self, core=None, apps=None, custom=None, storage=None):
         self._core, self._apps, self._custom = core, apps, custom
@@ -113,12 +137,12 @@ class RolloutSignals:
                 return None
             return dict(key=f'{namespace}:{controller_uid}:{generation}', namespace=namespace,
                         kind=kind, name=name, uid=controller_uid, generation=generation,
-                        longhorn=longhorn, member=member)
+                        longhorn=longhorn, member=member, availability=_availability(obj, kind))
         except Exception:
             return None
 
     def _health(self, obj, kind):
-        s, spec, m = _get(obj, 'status'), _get(obj, 'spec'), _get(obj, 'metadata')
+        s, m = _get(obj, 'status'), _get(obj, 'metadata')
         if not s or _get(s, 'observed_generation') is None:
             return 'unknown', 'Controller status unavailable'
         for c in (_get(s, 'conditions', []) or []):
@@ -126,14 +150,7 @@ class RolloutSignals:
                 return 'critical', 'Controller reports a failed rollout'
         if _get(s, 'observed_generation') < _get(m, 'generation', 0):
             return 'unknown', 'Controller has not observed its generation'
-        if kind == 'DaemonSet':
-            desired = _get(s, 'desired_number_scheduled')
-            ready, updated = _get(s, 'number_available') or 0, _get(s, 'updated_number_scheduled') or 0
-        else:
-            desired = _get(spec, 'replicas', 1)
-            ready, updated = _get(s, 'available_replicas') or 0, _get(s, 'updated_replicas') or 0
-            if kind == 'StatefulSet':
-                ready = _get(s, 'ready_replicas') or 0
+        ready, desired, updated = _counts(obj, kind)
         if desired is None or desired <= 0:
             return 'unknown', 'Availability evidence incomplete'
         if ready < desired:
@@ -259,16 +276,17 @@ class RolloutSignals:
                 else:
                     results.append(('unknown', 'Storage volume health unconfirmed'))
             self._registrations(plugin_desired, results, deadline)
-        critical = sorted({r[1] for r in results if r[0] == 'critical'})
-        if critical:
-            return 'critical', '. '.join(critical)
         m = _get(obj, 'metadata')
         identity_changed = obj is not None and (_get(m, 'uid') != context['uid'] or
                             _get(m, 'generation') != context['generation'])
+        availability = None if identity_changed else _availability(obj, kind)
+        critical = sorted({r[1] for r in results if r[0] == 'critical'})
+        if critical:
+            return 'critical', '. '.join(critical), availability
         if identity_changed and any(r[0] != 'healthy' for r in results):
-            return 'unknown', 'Controller identity changed. Current health unconfirmed'
+            return 'unknown', 'Controller identity changed. Current health unconfirmed', None
         for state in ('unknown', 'progressing'):
             match = next((r for r in results if r[0] == state), None)
             if match:
-                return match
-        return 'healthy', 'All affected components are healthy'
+                return state, match[1], availability
+        return 'healthy', 'All affected components are healthy', availability

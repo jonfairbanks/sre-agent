@@ -55,8 +55,8 @@ def classify(signals, namespace, pod, uid, container, reason, restarts, evidence
             return None
         diagnostic = re.sub(r"^\d{4}-\d\d-\d\dt\S+\s+", "", line)
         fingerprint = hashlib.sha256(f"{container}/{diagnostic}".encode()).hexdigest()
-        cause = f"{container} connection refused"
-    return {**ctx, "cause": cause, "key": f"{ctx['key']}:{fingerprint}"}
+        cause = "Connection refused"
+    return {**ctx, "container": container, "cause": cause, "key": f"{ctx['key']}:{fingerprint}"}
 
 
 def transition(row, state, reason, now):
@@ -76,31 +76,64 @@ def transition(row, state, reason, now):
     return None, reason, "escalation" if reason and reason != row["last_alert"] else None
 
 
-def _visible_reason(reason):
-    # Large storage inventories can fill the Slack text limit.
-    suffix = ". " + SUSTAINED_REASON
-    if reason and reason.endswith(suffix):
-        return f"{SUSTAINED_REASON}. {reason.removesuffix(suffix)}"
-    return reason
+def _escalation(reason):
+    if reason == SUSTAINED_REASON or reason.endswith(". " + SUSTAINED_REASON):
+        detail = reason.removesuffix(SUSTAINED_REASON).removesuffix(". ")
+        return "Rollout Still Unhealthy After Five Minutes", detail
+    return "Rollout Needs Attention", reason
+
+
+def _layout(ctx, count, members=(), detail="", evidence="", recovered=False):
+    """Keep the current controller snapshot separate from the original crash."""
+    kind, name = ctx["kind"], ctx["name"]
+    lines = [f"*{kind}* `{name}` · Generation {ctx['generation']}"]
+    counts = ctx.get("availability")
+    if counts:
+        label = "Ready" if kind == "StatefulSet" else "Availability"
+        unit = "nodes" if kind == "DaemonSet" else "replicas"
+        lines.append(f"*{label}* {counts['ready']}/{counts['desired']} {unit}")
+    else:
+        lines.append("*Availability* Unknown")
+    if detail == f"{name} ({AVAILABILITY_LOSS})":
+        detail = "" if counts else AVAILABILITY_LOSS
+    if ctx.get("container"):
+        lines.append(f"*Container* `{ctx['container']}`")
+    failure = "Original Failure" if recovered else "Failure"
+    lines.extend([f"*{failure}* {ctx['cause']}", f"*Crashes* {count}"])
+    others = sorted(set(members) - {name})
+    if others:
+        lines.append("*Affected Workloads* " + ", ".join(f"`{item}`" for item in others))
+    if detail:
+        lines.append(f"*Status* {detail}")
+    body = "\n".join(lines)
+    if evidence:
+        return f"{body}\n\n*Crash Evidence*\n{evidence}"
+    return body if len(body) <= 2499 else body[:2498] + "…"
+
+
+def crash_message(payload):
+    """Format at delivery so evidence retries always store only the raw evidence."""
+    if payload.get("rollout") and "crash_count" in payload:
+        ctx = payload["rollout"]
+        return _layout(ctx, payload["crash_count"], [ctx["member"]], evidence=payload["message"])
+    return payload["message"]
 
 
 def parent_alert(row):
     """Combine the latest incident state with the original, possibly enriched evidence."""
-    ctx = row["context"]
     if row["closed_at"]:
         severity, title, detail = "ok", "Rollout Recovered", "Healthy for one minute"
     elif row["healthy_since"]:
         severity, title, detail = "warning", "Confirming Recovery", "Waiting for one minute of health"
     elif row["last_alert"]:
-        severity, title, detail = "critical", "Rollout Needs Attention", _visible_reason(row["last_alert"])
+        severity = "critical"
+        title, detail = _escalation(row["last_alert"])
     else:
         severity, title, detail = "critical", "Rollout Crash Detected", "Monitoring rollout health"
     return {
-        "severity": severity,
-        "title": f"{title} ({ctx['name']}, {ctx['cause']})",
-        "namespace": ctx["namespace"],
-        "message": (f"{detail[:350]}. Crash reports: {row['crash_count']}.\n"
-                    f"{row['evidence']}"),
+        "severity": severity, "title": title, "namespace": row["context"]["namespace"],
+        "message": _layout(row["context"], row["crash_count"], row["members"], detail[:350],
+                           evidence=row["evidence"], recovered=bool(row["closed_at"] or row["healthy_since"])),
         "message_channel": row["root_channel"],
         "message_ts": row["root_ts"],
     }
@@ -116,14 +149,11 @@ def summary(row, role, reason, now):
         and now - row["created_at"] <= timedelta(seconds=2 * POLL_SECONDS)
         and reason == f"{ctx['name']} ({AVAILABILITY_LOSS})"
     )
-    scope = f"{ctx['kind']}/`{ctx['name']}` generation {ctx['generation']}"
-    detail = "Healthy for one minute" if recovery else _visible_reason(reason)
+    title, detail = ("Rollout Recovered", "Healthy for one minute") if recovery else _escalation(reason)
     return {
         "type": "crash_alert", "incident_id": row["id"], "incident_role": role,
         "namespace": ctx["namespace"], "severity": "ok" if recovery else "critical",
         "reply_broadcast": not recovery and not initial_loss,
-        "title": "Rollout Recovered" if recovery else "Rollout Needs Attention",
-        "message": (f"{scope}. {ctx['cause']}. {detail}. "
-                    f"Crash reports: {row['crash_count']}. "
-                    f"Workloads: {', '.join(sorted(row['members']))}.")[:2499],
+        "title": title,
+        "message": _layout(ctx, row["crash_count"], row["members"], detail, recovered=recovery),
     }

@@ -102,8 +102,9 @@ class SlackNotifier:
         # Give the crash summary, logs, and events separate reading surfaces.
         sections = [""]
         in_code = False
+        headings = ("Recent Logs", "Recent Warning Events", "*Crash Evidence*")
         for line in message.splitlines():
-            if not in_code and line.startswith(("Recent Logs", "Recent Warning Events")) and sections[-1]:
+            if not in_code and line.startswith(headings) and sections[-1]:
                 sections.append("")
             sections[-1] += ("\n" if sections[-1] else "") + line
             if line.startswith("```"):
@@ -123,6 +124,9 @@ class SlackNotifier:
             # in the fallback so readers can understand the update in-channel.
             scope = f" · Namespace: {namespace}" if namespace else ""
             fallback = f"{emoji} {severity.title()}: {title}{scope}\n{message[:2900]}"
+        elif message.startswith(("*Deployment* `", "*DaemonSet* `", "*StatefulSet* `")):
+            # Short rollout headings need context in notifications. Leave logs out.
+            fallback += "\n" + sections[0].rstrip()
         return self._post(blocks=blocks, color=color, text=fallback,
                           notification_id=notification_id, raise_on_error=raise_on_error,
                           top_level=True, message_ts=message_ts, message_channel=message_channel,
