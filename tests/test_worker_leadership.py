@@ -23,6 +23,7 @@ class Connection:
         self.server = server
         self.closed = False
         self.failed = False
+        self.verifications = 0
 
     def execute(self, sql, params=None):
         if self.failed:
@@ -33,6 +34,9 @@ class Connection:
             value = self.server.owner in (None, self)
             if value:
                 self.server.owner = self
+        elif 'FROM pg_locks' in sql:
+            self.verifications += 1
+            value = self.server.owner is self
         elif 'SELECT value' in sql:
             result.fetchone.return_value = ((self.server.cadence,) if self.server.cadence else None)
             return result
@@ -153,6 +157,8 @@ def test_stop_waits_for_worker_drain(monkeypatch):
         original = server.owner
         stopping = asyncio.create_task(manager.stop())
         await entered.wait()
+        previous = original.verifications
+        await until(lambda: original.verifications > previous)
         assert not original.closed
         assert not stopping.done()
         release.set()
@@ -221,3 +227,65 @@ def test_postgres_rollover_preserves_cadence(monkeypatch):
     finally:
         with psycopg.connect(url, autocommit=True) as admin:
             admin.execute(sql.SQL('DROP SCHEMA {} CASCADE').format(sql.Identifier(schema)))
+
+
+def test_only_verified_active_workers_emit_heartbeats(monkeypatch, caplog):
+    async def run():
+        server = Server()
+        monkeypatch.setattr(leadership, "connect", server.connect)
+        caplog.set_level("INFO", logger=leadership.__name__)
+        available = Mock(return_value=False)
+        worker = Mock(start=AsyncMock(), stop=AsyncMock(), pause_background=AsyncMock())
+        manager = leadership.WorkerLeadership("db", worker, None, .01, monitoring_available=available)
+        standby = Mock(return_value=True)
+        other = leadership.WorkerLeadership("db", None, None, .01, monitoring_available=standby)
+        await manager.start()
+        try:
+            await until(lambda: available.called)
+            owner = server.owner
+            assert owner.verifications > 0
+            await other.start()
+            await until(lambda: other.healthy)
+            assert "Monitoring workers healthy" not in caplog.text
+            available.side_effect = ValueError()
+            await until(lambda: "Worker status unavailable" in caplog.text)
+            assert manager.is_leader and server.owner is owner
+            available.side_effect = None
+            available.return_value = True
+            await until(lambda: "Monitoring workers healthy" in caplog.text)
+            standby.assert_not_called()
+            # The backend still accepts queries but no longer holds the lock.
+            server.owner = object()
+            await until(lambda: owner.closed)
+            worker.pause_background.assert_awaited_once()
+            assert not manager.is_leader
+            assert owner.closed
+            assert caplog.messages.count("Monitoring workers healthy") == 1
+        finally:
+            await asyncio.gather(manager.stop(), other.stop())
+
+    asyncio.run(run())
+
+
+def test_postgres_idle_leader_expires_without_changing_other_sessions(monkeypatch):
+    import os
+    import time
+
+    import pytest
+
+    url = os.environ.get("TEST_DATABASE_URL")
+    if not url:
+        pytest.skip("TEST_DATABASE_URL is required for PostgreSQL integration")
+
+    monkeypatch.setattr(leadership, "LEADER_IDLE_TIMEOUT", "1s")
+    with leadership.connect(url) as observer, leadership.connect(url) as owner:
+        initial = observer.execute("SHOW idle_session_timeout").fetchone()
+        assert leadership._claim_leadership(owner)
+        leadership._verify_leadership(owner)
+        assert not observer.execute("SELECT pg_try_advisory_lock(%s)", (leadership.LEADER_LOCK,)).fetchone()[0]
+        deadline = time.monotonic() + 5
+        while not observer.execute("SELECT pg_try_advisory_lock(%s)", (leadership.LEADER_LOCK,)).fetchone()[0]:
+            assert time.monotonic() < deadline, "Idle session retained leadership"
+            time.sleep(.05)
+        assert observer.execute("SHOW idle_session_timeout").fetchone() == initial
+        leadership._verify_leadership(observer)

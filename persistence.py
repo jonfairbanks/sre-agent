@@ -43,6 +43,14 @@ POSTGRES_TRANSPORT = {
     "keepalives_count": 3,
     "tcp_user_timeout": 10_000,  # milliseconds
 }
+POSTGRES_RECONNECT_TIMEOUT = 10  # seconds per pool retry cycle
+
+
+def _replenish_postgres_pool(pool) -> None:
+    # Psycopg drops the failed connection slot once a retry cycle expires.
+    # Reapply the configured bounds to replenish any missing minimum slots.
+    if not pool.closed:
+        pool.resize(pool.min_size, pool.max_size)
 
 
 SCHEMA = """
@@ -1173,6 +1181,8 @@ def init_persistence(database_url: str = "") -> tuple[Any, Any, Any]:
             min_size=1,
             max_size=10,
             open=True,
+            reconnect_timeout=POSTGRES_RECONNECT_TIMEOUT,
+            reconnect_failed=_replenish_postgres_pool,
             # PostgresSaver requires both of these on every connection.
             kwargs={**POSTGRES_TRANSPORT, "autocommit": True, "row_factory": dict_row},
         )
