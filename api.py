@@ -23,6 +23,7 @@ from langgraph.types import Command
 from pydantic import BaseModel
 from sse_starlette.sse import EventSourceResponse
 
+import config
 from config import (
     CORS_ALLOW_ORIGINS,
     DATABASE_URL,
@@ -1034,7 +1035,6 @@ async def lifespan(app: FastAPI):
 
     # Start shared workers before accepting Slack requests.
     from scheduler import MonitoringScheduler
-    from config import CRASH_WATCH_ENABLED
     from crash_watcher import CrashWatcher
     from rollout_signals import RolloutSignals
     from worker_leadership import WorkerLeadership
@@ -1047,11 +1047,13 @@ async def lifespan(app: FastAPI):
     if MONITORING_ENABLED:
         if DATABASE_URL and _db.available:
             _leadership = WorkerLeadership(
-                DATABASE_URL, _scheduler, _crash_watcher if CRASH_WATCH_ENABLED else None)
+                DATABASE_URL, _scheduler, _crash_watcher if config.CRASH_WATCH_ENABLED else None,
+                monitoring_available=_monitoring_available,
+            )
             await _leadership.start()
         else:
             await _scheduler.start()
-            if CRASH_WATCH_ENABLED:
+            if config.CRASH_WATCH_ENABLED:
                 await _crash_watcher.start()
 
     main_loop = asyncio.get_running_loop()
@@ -1147,6 +1149,19 @@ class EditRequest(BaseModel):
 # Routes
 # ---------------------------------------------------------------------------
 
+def _worker_snapshot():
+    scheduler = _scheduler
+    task = scheduler._task if scheduler is not None else None
+    return {
+        "scheduler_running": bool(task is not None and not task.done() and scheduler._running),
+        "crash_watcher": _crash_watcher.status() if _crash_watcher else None,
+    }
+
+
+def _monitoring_available():
+    return _monitoring_status(_worker_snapshot(), _leadership.status() if _leadership else None)["available"]
+
+
 @app.get("/health")
 def health():
     # Deliberately still "ok" when Postgres is down: this is the liveness probe,
@@ -1158,8 +1173,7 @@ def health():
         "in_cluster": os.path.exists("/var/run/secrets/kubernetes.io/serviceaccount/token"),
         "slack_enabled": _notifier.enabled if _notifier else False,
         "slack": _slack_health.status(),
-        "scheduler_running": _scheduler._running if _scheduler else False,
-        "crash_watcher": _crash_watcher.status() if _crash_watcher else None,
+        **_worker_snapshot(),
         "state_backend": _db.kind if _db else "uninitialized",
         "durable_state": _db.available if _db else False,
         "approvals_restricted": bool(SLACK_APPROVER_IDS),
@@ -1192,6 +1206,7 @@ def runtime_status():
     """Operational status may query durable storage; /health remains liveness."""
     result = health()
     result["worker_leadership"] = _leadership.status() if _leadership else None
+    result["monitoring"] = _monitoring_status(result, result["worker_leadership"])
     result["delivery"] = {"available": False}
     result["recent_monitor_check"] = None
     result["database_read_healthy"] = False
@@ -1215,6 +1230,29 @@ def runtime_status():
     return result
 
 
+def _monitoring_status(status, election):
+    watcher = status["crash_watcher"] or {}
+    crash_watch_enabled = MONITORING_ENABLED and config.CRASH_WATCH_ENABLED
+    if not MONITORING_ENABLED:
+        state = "disabled"
+    elif _slack_shutdown.is_set():
+        state = "unavailable"
+    elif _scheduler is None:
+        state = "starting"
+    elif election and not (election["running"] and election["healthy"]):
+        state = "unavailable"
+    elif election and election["role"] == "standby":
+        state = "standby"
+    elif not status["scheduler_running"] or (
+        crash_watch_enabled and not all(watcher.get(key) for key in ("running", "pods_connected", "events_connected"))
+    ):
+        state = "unavailable"
+    else:
+        state = "available"
+    return {"enabled": MONITORING_ENABLED, "available": state == "available", "state": state,
+            "crash_watch_enabled": crash_watch_enabled}
+
+
 @app.get("/metrics", response_class=PlainTextResponse)
 def runtime_metrics():
     """Fixed metric names and bounded labels without resource or identity data."""
@@ -1229,7 +1267,9 @@ def runtime_metrics():
         "sre_agent_slack_outbound_successes_total": ("counter", outbound["successes"]),
         "sre_agent_slack_outbound_failures_total": ("counter", outbound["failures"]),
         "sre_agent_durable_state_available": ("gauge", int(_db is not None and _db.available)),
-        "sre_agent_scheduler_running": ("gauge", int(_scheduler is not None and _scheduler._running)),
+        "sre_agent_scheduler_running": ("gauge", int(status["scheduler_running"])),
+        "sre_agent_monitoring_enabled": ("gauge", int(status["monitoring"]["enabled"])),
+        "sre_agent_monitoring_available": ("gauge", int(status["monitoring"]["available"])),
     }
     values["sre_agent_database_read_healthy"] = ("gauge", int(status["database_read_healthy"]))
     if status["database_read_healthy"]:

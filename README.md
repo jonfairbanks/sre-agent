@@ -340,6 +340,23 @@ Check snapshots and finding transitions are retained for 30 days.
 Note the trade-off. The bot's durability now depends on a database inside the
 cluster it monitors. A cluster-wide outage takes the audit trail with it.
 
+### Monitoring Availability
+
+Background leadership requires PostgreSQL 14 or later and a direct connection
+or a session pooler. Transaction pooling cannot preserve session locks. The
+leader verifies its advisory lock every five seconds. PostgreSQL expires that
+session after 25 idle seconds. Long-running checks and shared connections keep
+their own settings. The pool retries dropped connections in ten-second cycles
+and replenishes its minimum capacity even without incoming requests.
+
+A standby can serve requests while another replica runs monitoring. Check
+`/api/status` under `monitoring` or aggregate `sre_agent_monitoring_available`
+across replicas. When monitoring is enabled, at least one replica should be
+active after a handoff. The elected leader logs `Monitoring workers healthy`
+every 30 seconds while the scheduler task and any configured pod and event
+watches are active. Alert on sustained absence across all replicas. Check log
+delivery as well as the workers when investigating a missing heartbeat.
+
 ### Audit Trail
 
 `GET /api/audit?limit=50` returns recent HITL decisions, showing who approved

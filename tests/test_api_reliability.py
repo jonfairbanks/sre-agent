@@ -15,7 +15,8 @@ from schemas import HealthReport
 
 @pytest.fixture
 def api_state(monkeypatch):
-    for name in ("_notifier", "_agent", "_scheduler", "_db", "_delivery", "_slack_handler", "_crash_watcher"):
+    for name in ("_notifier", "_agent", "_scheduler", "_db", "_delivery", "_slack_handler",
+                 "_slack_inbox", "_crash_watcher", "_leadership"):
         monkeypatch.setattr(api, name, None)
     monkeypatch.setattr(api, "_slack_health", SlackRuntimeHealth())
     monkeypatch.setattr(api, "_slack_shutdown", threading.Event())
@@ -230,6 +231,68 @@ def test_metrics_include_queue_age_and_stale_last_check(api_state, monkeypatch):
     assert "sre_agent_monitor_last_check_timestamp_seconds" in text
     since = db.recent_monitor_checks.call_args.kwargs["since"]
     assert (now - since).days >= 29
+
+
+@pytest.mark.parametrize("enabled,role,coordinator_healthy,scheduler_alive,watch_enabled,watch_connected,state", [
+    (False, None, True, None, True, False, "disabled"),
+    (True, None, True, None, True, False, "starting"),
+    (True, "standby", True, False, True, False, "standby"),
+    (True, "standby", False, False, True, False, "unavailable"),
+    (True, "leader", False, True, True, True, "unavailable"),
+    (True, "leader", True, False, True, True, "unavailable"),
+    (True, "leader", True, True, True, False, "unavailable"),
+    (True, "leader", True, True, True, True, "available"),
+    (True, "leader", True, True, False, False, "available"),
+    (True, None, True, True, True, True, "available"),
+])
+def test_monitoring_availability_reports_active_worker(
+    api_state, monkeypatch, enabled, role, coordinator_healthy, scheduler_alive,
+    watch_enabled, watch_connected, state,
+):
+    monkeypatch.setattr(api, "MONITORING_ENABLED", enabled)
+    monkeypatch.setattr(api.config, "CRASH_WATCH_ENABLED", watch_enabled)
+    if role is not None:
+        election = {"role": role, "running": True, "healthy": coordinator_healthy}
+        monkeypatch.setattr(api, "_leadership", SimpleNamespace(status=lambda: election))
+    if scheduler_alive is not None:
+        task = SimpleNamespace(done=lambda: not scheduler_alive)
+        monkeypatch.setattr(api, "_scheduler", SimpleNamespace(_task=task, _running=True))
+    watcher = {"running": True, "pods_connected": True, "events_connected": watch_connected}
+    monkeypatch.setattr(api, "_crash_watcher", SimpleNamespace(status=lambda: watcher))
+    client = TestClient(api.app)
+
+    status = client.get("/api/status").json()
+    assert status["monitoring"] == {"enabled": enabled, "available": state == "available", "state": state,
+                                    "crash_watch_enabled": enabled and watch_enabled}
+    assert status["scheduler_running"] is bool(scheduler_alive)
+    metrics = client.get("/metrics").text
+    assert f"sre_agent_monitoring_enabled {int(enabled)}\n" in metrics
+    assert f"sre_agent_monitoring_available {int(state == 'available')}\n" in metrics
+
+
+def test_stopped_monitoring_is_visible_while_ready(api_state, monkeypatch):
+    from contextlib import nullcontext
+
+    conn = Mock()
+    conn.transaction.return_value = nullcontext()
+    db = Mock(available=True, kind="postgres")
+    db._pool.connection.return_value = nullcontext(conn)
+    db.delivery_status.return_value = {"available": True, "pending": 0, "in_flight": 0}
+    db.recent_monitor_checks.return_value = []
+    monkeypatch.setattr(api, "_db", db)
+    monkeypatch.setattr(api, "MONITORING_ENABLED", True)
+    monkeypatch.setattr(api, "_slack_inbox", SimpleNamespace(thread=SimpleNamespace(is_alive=lambda: True)))
+    api._slack_health.socket_state("connected")
+    election = {"role": "leader", "running": True, "healthy": True}
+    monkeypatch.setattr(api, "_leadership", SimpleNamespace(status=lambda: election))
+    task = SimpleNamespace(done=lambda: True)
+    monkeypatch.setattr(api, "_scheduler", SimpleNamespace(_task=task, _running=True))
+    client = TestClient(api.app)
+
+    assert client.get("/ready").status_code == 200
+    assert client.get("/health").status_code == 200
+    assert client.get("/api/status").json()["monitoring"]["state"] == "unavailable"
+    assert "sre_agent_monitoring_available 0\n" in client.get("/metrics").text
 
 
 def test_socket_routes_messages_and_mentions_separately(api_state, monkeypatch, caplog):
