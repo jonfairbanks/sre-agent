@@ -7,6 +7,8 @@ import logging
 
 import psycopg
 
+from persistence import POSTGRES_TRANSPORT
+
 log = logging.getLogger(__name__)
 LEADER_LOCK = 731846201
 CHECK_LOCK = 731846202
@@ -14,11 +16,10 @@ CHECK_LOCK = 731846202
 
 def connect(database_url):
     # A dedicated session must never return its advisory locks to a pool.
-    return psycopg.connect(database_url, autocommit=True, connect_timeout=5,
-                            keepalives=1, keepalives_idle=5,
-                            keepalives_interval=2, keepalives_count=3,
-                            tcp_user_timeout=10000,
-                            options="-c statement_timeout=10000")
+    return psycopg.connect(
+        database_url, autocommit=True, options="-c statement_timeout=10000",
+        **POSTGRES_TRANSPORT,
+    )
 
 
 @contextmanager

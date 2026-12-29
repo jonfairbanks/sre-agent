@@ -14,6 +14,8 @@ first_seen CASE expression, make_interval, = ANY(...), and the atomic counter.
 from __future__ import annotations
 
 import os
+import socket
+import sys
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -35,7 +37,7 @@ NOW = datetime.now(timezone.utc)
 def db():
     _ck, _st, database = init_persistence(TEST_DSN)
     if not isinstance(database, PostgresDatabase):
-        pytest.skip("could not reach TEST_DATABASE_URL")
+        pytest.fail("PostgreSQL initialization failed with TEST_DATABASE_URL set")
     yield database
     database.close()
 
@@ -48,6 +50,19 @@ def clean(db):
             "TRUNCATE sessions, hitl_audit, finding_aliases, finding_state, monitor_reports, monitor_meta, monitor_checks, finding_observations, notification_outbox"
         )
     yield
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux TCP socket options")
+def test_pooled_socket_has_tcp_failure_limits(db):
+    with db._pool.connection() as conn:
+        if not conn.info.hostaddr:
+            pytest.skip("TCP connection required")
+        with socket.fromfd(conn.fileno(), socket.AF_INET, socket.SOCK_STREAM) as sock:
+            assert sock.getsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE) == 1
+            assert sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE) == 5
+            assert sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL) == 2
+            assert sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT) == 3
+            assert sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_USER_TIMEOUT) == 10_000
 
 
 def finding(severity="critical", resource_name="api-6b474476c4-6nqxr",

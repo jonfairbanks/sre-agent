@@ -33,6 +33,18 @@ from monitor_state import ReportDiff, StoredFinding, serialize_diff
 log = logging.getLogger("sre-agent.persistence")
 
 
+# Worker shutdown waits for in-flight database calls. Bound broken TCP
+# connections even after checkout, without limiting healthy SQL statements.
+POSTGRES_TRANSPORT = {
+    "connect_timeout": 5,
+    "keepalives": 1,
+    "keepalives_idle": 5,
+    "keepalives_interval": 2,
+    "keepalives_count": 3,
+    "tcp_user_timeout": 10_000,  # milliseconds
+}
+
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS sessions (
     id                text PRIMARY KEY,
@@ -1162,7 +1174,7 @@ def init_persistence(database_url: str = "") -> tuple[Any, Any, Any]:
             max_size=10,
             open=True,
             # PostgresSaver requires both of these on every connection.
-            kwargs={"autocommit": True, "row_factory": dict_row},
+            kwargs={**POSTGRES_TRANSPORT, "autocommit": True, "row_factory": dict_row},
         )
 
         checkpointer = PostgresSaver(pool)
